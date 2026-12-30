@@ -1035,8 +1035,8 @@ class ZombieSiegeCoreTest {
         // Navigation: every spawn point, objective and resupply station must be
         // reachable from player spawn with doors open and all props solid.
         val grid = NavigationGrid()
-        val solids = map.activeSolidObstacles(includeBarricades = false)
         for (door in map.doors) door.isOpen = true
+        val solids = map.activeSolidObstacles(includeBarricades = false)
         grid.updateFlowField(0f, 0f, solids, doorStateHash = 1)
         for ((name, point) in namedPoints) {
             val (x, z) = point

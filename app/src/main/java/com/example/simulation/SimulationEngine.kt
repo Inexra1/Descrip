@@ -31,7 +31,6 @@ import com.example.world.CollisionSystem
 import com.example.world.FacilityMap
 import com.example.world.NavigationGrid
 import com.example.world.PlasmaBarrel
-import android.opengl.Matrix
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,6 +39,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 import kotlin.random.Random
 
 class SimulationEngine(
@@ -324,11 +324,6 @@ class SimulationEngine(
     // Fixed-timestep accumulator (see step()/stepFixed()): frame deltas are consumed
     // in identical FIXED_DT substeps regardless of display refresh rate.
     private var accumulator = 0f
-    private val projM = FloatArray(16)
-    private val viewM = FloatArray(16)
-    private val vpM = FloatArray(16)
-    private val worldVec = FloatArray(4)
-    private val clipVec = FloatArray(4)
 
     fun setViewportAspect(aspect: Float) {
         viewportAspect = aspect.coerceIn(0.5f, 4.0f)
@@ -3599,27 +3594,37 @@ class SimulationEngine(
         // Project through the SAME camera the renderer uses for this frame (position,
         // shake-offset yaw/pitch, walk bob and effective FOV all come from RenderFrame),
         // so damage numbers stay pinned to their targets while ADS/sprint/shake move.
+        // Manual basis math is used instead of android.opengl.Matrix: the simulation
+        // must stay runnable in plain JVM unit tests (Android stubs throw "not mocked").
         val frame = currentRenderFrame
         val cosP = cos(frame.pitch)
-        val lookX = frame.camX + sin(frame.yaw) * cosP
-        val lookY = frame.camY + sin(frame.pitch)
-        val lookZ = frame.camZ - cos(frame.yaw) * cosP
-
-        Matrix.perspectiveM(projM, 0, frame.fovDeg.coerceIn(28f, 108f), viewportAspect, 0.1f, 80f)
-        Matrix.setLookAtM(viewM, 0, frame.camX, frame.camY, frame.camZ, lookX, lookY, lookZ, 0f, 1f, 0f)
-        Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0)
+        val sinP = sin(frame.pitch)
+        val sinY = sin(frame.yaw)
+        val cosY = cos(frame.yaw)
+        // Camera basis matching Matrix.setLookAtM(cam, cam+forward, +Y up):
+        // forward into the screen, right, and true up (right x forward)
+        val fwdX = sinY * cosP
+        val fwdY = sinP
+        val fwdZ = -cosY * cosP
+        val rightLen = sqrt(fwdX * fwdX + fwdZ * fwdZ).coerceAtLeast(1e-5f)
+        val rightX = -fwdZ / rightLen
+        val rightZ = fwdX / rightLen
+        val upX = -rightZ * fwdY
+        val upY = rightZ * fwdX - rightX * fwdZ
+        val upZ = rightX * fwdY
+        val tanHalfFov = tan(frame.fovDeg.coerceIn(28f, 108f) * (Math.PI / 360.0).toFloat())
 
         val out = ArrayList<FloatingDamageUi>(floatingDamages.size)
         for (d in floatingDamages) {
-            worldVec[0] = d.x
-            worldVec[1] = d.y
-            worldVec[2] = d.z
-            worldVec[3] = 1f
-            Matrix.multiplyMV(clipVec, 0, vpM, 0, worldVec, 0)
-            val w = clipVec[3]
-            if (w <= 0.1f) continue
-            val ndcX = clipVec[0] / w
-            val ndcY = clipVec[1] / w
+            val dx = d.x - frame.camX
+            val dy = d.y - frame.camY
+            val dz = d.z - frame.camZ
+            val depth = dx * fwdX + dy * fwdY + dz * fwdZ
+            if (depth <= 0.1f) continue
+            val viewX = dx * rightX + dz * rightZ
+            val viewY = dx * upX + dy * upY + dz * upZ
+            val ndcX = (viewX / depth) / (tanHalfFov * viewportAspect)
+            val ndcY = (viewY / depth) / tanHalfFov
             val sx = ndcX * 0.5f + 0.5f
             val sy = 0.5f - ndcY * 0.5f
             if (sx !in -0.05f..1.05f || sy !in -0.05f..1.05f) continue
