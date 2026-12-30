@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">Zombie Siege</string>
+    <string name="sector_header">SECTOR-04 BIO-RESEARCH FACILITY // CONTAINMENT BREACH</string>
+    <string name="protocol_badge">CLASS-IV OUTBREAK PROTOCOL</string>
+    <string name="main_menu_subtitle">Hold the quarantined research wing against escalating undead waves, manage your two-weapon loadout, and survive rare horde breaches.</string>
+    <string name="operator_footer">OPERATOR: VANCE-07</string>
+    <string name="build_version">BUILD 1.4.2</string>
+    <string name="action_play">PLAY</string>
+    <string name="action_load_game">LOAD GAME</string>
+    <string name="action_armory">ARMORY</string>
+    <string name="action_settings">SETTINGS</string>
+    <string name="action_statistics">GAME STATISTICS</string>
+    <string name="action_exit">EXIT</string>
+    <string name="action_resume">RESUME</string>
+    <string name="action_controls">CONTROLS</string>
+    <string name="action_restart">RESTART</string>
+    <string name="action_main_menu">RETURN TO MAIN MENU</string>
+    <string name="pause_badge">SIMULATION PAUSED // ENTITIES FROZEN</string>
+    <string name="pause_title">GAME PAUSED</string>
+    <string name="game_over_badge">OPERATOR VANCE-07 // SIGNAL LOST</string>
+    <string name="game_over_title">GAME OVER</string>
+    <string name="game_over_subtitle">Containment perimeter overwhelmed in Sector-04. Combat telemetry archived.</string>
+    <string name="escalation_rule">Medical supply costs increase after every purchase of the same item. Plan healing purchases carefully across late waves.</string>
+</resources>
