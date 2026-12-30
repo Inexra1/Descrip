@@ -130,6 +130,41 @@ class NavigationGrid(
                 val len = sqrt(dx * dx + dz * dz).coerceAtLeast(0.001f)
                 return (dx / len) to (dz / len)
             }
+        } else if (curDist == Int.MAX_VALUE) {
+            // Entity got shoved inside a wall-padding cell: step out to nearest reachable open cell
+            var bestScore = Float.MAX_VALUE
+            var bestDist = Int.MAX_VALUE
+            var bestC = c
+            var bestR = r
+            for (dr in -1..1) {
+                for (dc in -1..1) {
+                    if (dc == 0 && dr == 0) continue
+                    val nc = c + dc
+                    val nr = r + dr
+                    if (nc !in 0 until cols || nr !in 0 until rows) continue
+                    val nd = distField[idx(nc, nr)]
+                    if (nd >= Int.MAX_VALUE) continue
+                    val wx = minX + (nc + 0.5f) * cellSize
+                    val wz = minZ + (nr + 0.5f) * cellSize
+                    val ddx = wx - fromX
+                    val ddz = wz - fromZ
+                    val dSq = ddx * ddx + ddz * ddz
+                    if (dSq < bestScore - 0.01f || (kotlin.math.abs(dSq - bestScore) <= 0.01f && nd < bestDist)) {
+                        bestScore = dSq
+                        bestDist = nd
+                        bestC = nc
+                        bestR = nr
+                    }
+                }
+            }
+            if (bestDist < Int.MAX_VALUE) {
+                val wx = minX + (bestC + 0.5f) * cellSize
+                val wz = minZ + (bestR + 0.5f) * cellSize
+                val dx = wx - fromX
+                val dz = wz - fromZ
+                val len = sqrt(dx * dx + dz * dz).coerceAtLeast(0.001f)
+                return (dx / len) to (dz / len)
+            }
         }
 
         // Direct fallback (e.g. same cell or locked room awaiting breach)

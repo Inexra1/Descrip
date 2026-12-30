@@ -54,6 +54,7 @@ class SaveRepository(private val context: Context) {
     private fun slotScoreKey(slot: Int) = intPreferencesKey(if (slot == 1) "save_score" else "save_${slot}_score")
     private fun slotTimeKey(slot: Int) = stringPreferencesKey(if (slot == 1) "save_timestamp" else "save_${slot}_timestamp")
     private fun slotDiffKey(slot: Int) = stringPreferencesKey("save_${slot}_difficulty")
+    private fun slotKillsKey(slot: Int) = intPreferencesKey("save_${slot}_kills")
 
     suspend fun loadSettings(): GameSettings {
         val p = context.zombieSiegeStore.data.first()
@@ -198,6 +199,7 @@ class SaveRepository(private val context: Context) {
             p[slotScoreKey(safeSlot)] = score
             p[slotTimeKey(safeSlot)] = timestampLabel
             p[slotDiffKey(safeSlot)] = difficulty.name
+            p[slotKillsKey(safeSlot)] = kills
         }
         return loadAllSavedRuns()
     }
@@ -223,6 +225,31 @@ class SaveRepository(private val context: Context) {
             }
         }
         return list
+    }
+
+    data class SavedCheckpointData(
+        val primaryId: String,
+        val secondaryId: String?,
+        val medkits: Int,
+        val traps: Int,
+        val kills: Int,
+        val difficulty: DifficultyLevel
+    )
+
+    suspend fun loadCheckpointData(slotId: Int): SavedCheckpointData? {
+        val s = slotId.coerceIn(1, 3)
+        val p = context.zombieSiegeStore.data.first()
+        if (p[slotExistsKey(s)] != true) return null
+        val pri = p[slotPrimaryKey(s)] ?: "mk18"
+        val sec = p[slotSecondaryKey(s)]?.takeIf { it.isNotBlank() }
+        val meds = p[slotMedkitsKey(s)] ?: 2
+        val traps = p[slotTrapsKey(s)] ?: 1
+        val wave = p[slotWaveKey(s)] ?: 1
+        val credits = p[slotCreditsKey(s)] ?: 450
+        val score = p[slotScoreKey(s)] ?: 0
+        val kills = p[slotKillsKey(s)] ?: ((score - wave * 1000 - credits) / 25).coerceAtLeast(0)
+        val diff = DifficultyLevel.entries.firstOrNull { it.name == p[slotDiffKey(s)] } ?: DifficultyLevel.OPERATIVE
+        return SavedCheckpointData(pri, sec, meds, traps, kills, diff)
     }
 
     suspend fun loadSavedWeaponIds(slotId: Int): Pair<String, String?> {
@@ -260,6 +287,7 @@ class SaveRepository(private val context: Context) {
             p.remove(slotScoreKey(s))
             p.remove(slotTimeKey(s))
             p.remove(slotDiffKey(s))
+            p.remove(slotKillsKey(s))
         }
         return loadAllSavedRuns()
     }

@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.ControlMode
@@ -107,17 +108,17 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     val initial = state.settings
-    var quality by remember(initial) { mutableStateOf(initial.graphicsQuality) }
-    var resolution by remember(initial) { mutableStateOf(initial.resolutionPreset) }
-    var fps by remember(initial) { mutableIntStateOf(initial.targetFps) }
-    var sfx by remember(initial) { mutableFloatStateOf(initial.sfxVolume) }
-    var music by remember(initial) { mutableFloatStateOf(initial.musicVolume) }
-    var sens by remember(initial) { mutableFloatStateOf(initial.aimSensitivity) }
-    var fov by remember(initial) { mutableFloatStateOf(initial.fovDeg) }
-    var invertY by remember(initial) { mutableStateOf(initial.invertY) }
-    var controlMode by remember(initial) { mutableStateOf(initial.controlMode) }
-    var showTouch by remember(initial) { mutableStateOf(initial.showTouchHud) }
-    var touchOpacity by remember(initial) { mutableFloatStateOf(initial.touchOpacity) }
+    var quality by remember { mutableStateOf(initial.graphicsQuality) }
+    var resolution by remember { mutableStateOf(initial.resolutionPreset) }
+    var fps by remember { mutableIntStateOf(initial.targetFps) }
+    var sfx by remember { mutableFloatStateOf(initial.sfxVolume) }
+    var music by remember { mutableFloatStateOf(initial.musicVolume) }
+    var sens by remember { mutableFloatStateOf(initial.aimSensitivity) }
+    var fov by remember { mutableFloatStateOf(initial.fovDeg) }
+    var invertY by remember { mutableStateOf(initial.invertY) }
+    var controlMode by remember { mutableStateOf(initial.controlMode) }
+    var showTouch by remember { mutableStateOf(initial.showTouchHud) }
+    var touchOpacity by remember { mutableFloatStateOf(initial.touchOpacity) }
 
     val draft = GameSettings(
         graphicsQuality = quality,
@@ -471,7 +472,12 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        SectionTitle("CONTROL LAYOUT (PC & MOBILE)", Icons.Filled.Gamepad, Secondary)
+                        SectionTitle(
+                            title = "CONTROL LAYOUT (PC & MOBILE)",
+                            icon = Icons.Filled.Gamepad,
+                            color = Secondary,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
                         TacticalButton(
                             text = "BINDINGS",
                             onClick = onOpenControls,
@@ -554,8 +560,14 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SectionTitle(title: String, icon: ImageVector, color: Color) {
+private fun SectionTitle(
+    title: String,
+    icon: ImageVector,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
     Row(
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -566,7 +578,9 @@ private fun SectionTitle(title: String, icon: ImageVector, color: Color) {
             fontWeight = FontWeight.Bold,
             fontSize = 14.sp,
             letterSpacing = 0.8.sp,
-            color = color
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -624,7 +638,7 @@ private fun AudioMixControl(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
             ) {
                 Icon(icon, contentDescription = null, tint = if (muted) MutedSteel else accent, modifier = Modifier.size(16.dp))
                 Text(label, style = MonoSmall.copy(fontSize = 10.sp), color = if (muted) MutedSteel else OnBgDark)

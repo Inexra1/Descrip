@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -43,9 +44,11 @@ import com.example.ui.theme.SurfaceHigh
 import com.example.ui.theme.SurfaceLowest
 import com.example.ui.theme.Tertiary
 import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.tan
 
 private const val WORLD_MIN_X = -25.5f
 private const val WORLD_MAX_X = 25.5f
@@ -137,7 +140,7 @@ fun TacticalRadarMinimap(
                 .height(104.dp)
                 .padding(3.dp)
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            Canvas(modifier = Modifier.fillMaxSize().clipToBounds()) {
                 val scale = min(size.width / WORLD_SPAN_X, size.height / WORLD_SPAN_Z)
                 val mapW = WORLD_SPAN_X * scale
                 val mapH = WORLD_SPAN_Z * scale
@@ -238,6 +241,24 @@ fun TacticalRadarMinimap(
                     drawCircle(color = Color(0xFF42E6FF), radius = 1.6f, center = Offset(sx, sy))
                 }
 
+                // Deployed automated turrets (teal = loaded, amber = empty/needs refill)
+                for ((tx, tz, hasAmmo) in state.minimapTurrets) {
+                    val sx = toX(tx)
+                    val sy = toY(tz)
+                    val tCol = if (hasAmmo) Color(0xFF4ADE80) else Color(0xFFF59E0B)
+                    drawRect(
+                        color = tCol,
+                        topLeft = Offset(sx - 3.2f, sy - 3.2f),
+                        size = Size(6.4f, 6.4f)
+                    )
+                    drawRect(
+                        color = Color.Black.copy(alpha = 0.6f),
+                        topLeft = Offset(sx - 3.2f, sy - 3.2f),
+                        size = Size(6.4f, 6.4f),
+                        style = Stroke(width = 0.9f)
+                    )
+                }
+
                 // Objective relay markers
                 for (obj in state.minimapObjectives) {
                     val ox = toX(obj.x)
@@ -254,7 +275,15 @@ fun TacticalRadarMinimap(
                 val px = toX(state.minimapPlayerX)
                 val py = toY(state.minimapPlayerZ)
                 val yaw = state.minimapPlayerYaw
-                val halfFovRad = (state.settings.fovDeg.coerceIn(55f, 120f) * 0.5f) * (PI.toFloat() / 180f)
+                val activeWeapId = if (state.activeSlotIndex == 1) state.secondaryWeapon?.defId ?: state.primaryWeapon.defId else state.primaryWeapon.defId
+                val adsZoomMult = when (activeWeapId) {
+                    "ax50" -> 0.44f
+                    "mk18", "xr9" -> 0.68f
+                    else -> 0.78f
+                }
+                val effFovDeg = (state.settings.fovDeg * (1f - state.adsBlend * (1f - adsZoomMult))).coerceIn(28f, 120f)
+                val vHalfRad = (effFovDeg * 0.5f) * (PI.toFloat() / 180f)
+                val halfFovRad = atan(tan(vHalfRad) * state.viewportAspect.coerceIn(1.0f, 2.5f)).coerceAtMost(1.22f)
                 val coneLen = 11f * scale
                 val leftAngle = yaw - halfFovRad
                 val rightAngle = yaw + halfFovRad

@@ -18,7 +18,7 @@ object CollisionSystem {
     ): Pair<Float, Float> {
         var rx = x
         var rz = z
-        for (pass in 0..1) {
+        for (pass in 0..2) {
             for (b in obstacles) {
                 val closestX = rx.coerceIn(b.minX, b.maxX)
                 val closestZ = rz.coerceIn(b.minZ, b.maxZ)
@@ -119,7 +119,37 @@ object CollisionSystem {
     }
 
     /**
+     * Shortest horizontal distance from point (x, z) to an AABB's footprint (0 if inside).
+     */
+    fun pointToAabbDistanceXZ(x: Float, z: Float, box: Aabb): Float {
+        val closestX = x.coerceIn(box.minX, box.maxX)
+        val closestZ = z.coerceIn(box.minZ, box.maxZ)
+        val dx = x - closestX
+        val dz = z - closestZ
+        return sqrt(dx * dx + dz * dz)
+    }
+
+    /**
+     * Returns true if no solid obstacle in [obstacles] blocks the segment between two 3D points.
+     */
+    fun hasLineOfSight(
+        x1: Float, y1: Float, z1: Float,
+        x2: Float, y2: Float, z2: Float,
+        obstacles: List<Aabb>
+    ): Boolean {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val dz = z2 - z1
+        val dist = sqrt(dx * dx + dy * dy + dz * dz)
+        if (dist < 0.05f) return true
+        val inv = 1f / dist
+        val hitDist = nearestWallDistance(x1, y1, z1, dx * inv, dy * inv, dz * inv, dist, obstacles)
+        return hitDist >= dist - 0.12f
+    }
+
+    /**
      * Returns hit distance against an upright cylinder (enemy or boss), or Float.MAX_VALUE on miss.
+     * Properly handles point-blank shots where the ray origin lies inside the cylinder.
      */
     fun rayCylinderDistance(
         ox: Float, oy: Float, oz: Float,
@@ -130,14 +160,21 @@ object CollisionSystem {
         val rx = ox - cx
         val rz = oz - cz
         val a = dx * dx + dz * dz
-        if (a < 1e-6f) return Float.MAX_VALUE
+        if (a < 1e-6f) {
+            return if (rx * rx + rz * rz <= radius * radius && oy in -0.2f..(height + 0.25f)) 0f else Float.MAX_VALUE
+        }
         val b = 2f * (rx * dx + rz * dz)
         val c = rx * rx + rz * rz - radius * radius
         val disc = b * b - 4f * a * c
         if (disc < 0f) return Float.MAX_VALUE
         val sqrtD = sqrt(disc)
-        val t = (-b - sqrtD) / (2f * a)
-        if (t < 0f) return Float.MAX_VALUE
+        val t1 = (-b - sqrtD) / (2f * a)
+        val t2 = (-b + sqrtD) / (2f * a)
+        val t = when {
+            t1 >= 0f -> t1
+            t2 >= 0f -> 0f // Point-blank: ray starts inside target cylinder
+            else -> return Float.MAX_VALUE
+        }
         val hitY = oy + dy * t
         return if (hitY in -0.2f..(height + 0.25f)) t else Float.MAX_VALUE
     }

@@ -67,8 +67,11 @@ class SimulationEngine(
     // Player state
     private var px = 0f
     private var pz = 2.5f
+    private var velX = 0f
+    private var velZ = 0f
     private var yaw = 0f // 0 = looking north (-Z)
     private var pitch = 0f
+    private var recoilPitchOffset = 0f
     private var hp = 100f
     private var maxHp = 100f
     private var shield = 0f
@@ -78,6 +81,19 @@ class SimulationEngine(
     private var lastDamageTime = -10f
     private var toxicExposed = false
     private var regenTier = 0
+    private var isSprintingActive = false
+
+    // Tactical dash & melee shove
+    private var dashTimer = 0f
+    private var dashCooldown = 0f
+    private val dashDuration = 0.20f
+    private val dashCooldownMax = 1.65f
+    private var dashDirX = 0f
+    private var dashDirZ = -1f
+    private var invulnTimer = 0f
+    private var meleeCooldown = 0f
+    private val meleeCooldownMax = 0.85f
+    private var meleeSwingTimer = 0f
 
     // Input state (normalized)
     @Volatile private var moveX = 0f
@@ -91,12 +107,13 @@ class SimulationEngine(
     private var credits = 450
     private var totalCreditsEarned = 450
     private var activeSlotIndex = 0
-    private var primaryWeapon = WeaponState("mk18", 1, 30, 150)
-    private var secondaryWeapon: WeaponState? = WeaponState("m870", 1, 8, 32)
+    private var primaryWeapon = WeaponState("mk18", 1, 30, 180)
+    private var secondaryWeapon: WeaponState? = WeaponState("m870", 1, 8, 40)
     private val ownedWeapons = mutableListOf<WeaponState>()
     private val medicalPurchases = mutableMapOf<MedicalItemType, Int>()
     private var medkitCount = 2
     private var trapCount = 1
+    private var grenadeCount = 2
     private var damageUpgradeLevel = 1
     private var reloadUpgradeLevel = 1
 
@@ -104,13 +121,18 @@ class SimulationEngine(
     private var fireCooldown = 0f
     private var isReloading = false
     private var reloadTimer = 0f
+    private var reloadTotalSec = 1.5f
+    private var activeReloadAttempted = false
+    private var isMagOverclocked = false
+    private var swapAnimTimer = 0f
+    private var overchargeTimer = 0f
     private var recoilKick = 0f
     private var muzzleFlash = 0f
     private var hitMarkerAlpha = 0f
     private var lastHitWasCrit = false
     private var damageFlashAlpha = 0f
     private var screenShake = 0f
-    private var adsInput = false
+    @Volatile private var adsInput = false
     private var adsBlend = 0f
     private var footstepAccum = 0f
     private var shotsFiredWave = 0
@@ -198,6 +220,8 @@ class SimulationEngine(
         var animPhase: Float = 0f,
         var attackCooldown: Float = 0f,
         var pendingAbility: Int = 0, // 0=slam, 1=sonic, 2=charge, 3=toxic
+        var telegraphTargetX: Float = x,
+        var telegraphTargetZ: Float = z,
         var phase: Int = 1
     )
 
@@ -263,17 +287,30 @@ class SimulationEngine(
     )
 
     private class LootDrop(
-        val x: Float,
-        val z: Float,
-        val kind: Int, // 0=credits, 1=ammo, 2=medkit
+        var x: Float,
+        var z: Float,
+        val kind: Int, // 0=credits, 1=ammo, 2=medkit, 3=overcharge
         var timer: Float = 22f,
         var animPhase: Float = 0f
+    )
+
+    private class ThrownGrenade(
+        var x: Float,
+        var y: Float,
+        var z: Float,
+        var vx: Float,
+        var vy: Float,
+        var vz: Float,
+        var timer: Float = 0.85f,
+        val maxTimer: Float = 0.85f,
+        var spin: Float = 0f
     )
 
     private val enemies = mutableListOf<EnemyEntity>()
     private var activeBoss: BossEntity? = null
     private val hazards = mutableListOf<HazardZone>()
     private val defenses = mutableListOf<DefenseUnit>()
+    private val grenades = mutableListOf<ThrownGrenade>()
     private val tracers = mutableListOf<TracerFx>()
     private val particles = mutableListOf<ParticleFx>()
     private val lootDrops = mutableListOf<LootDrop>()
@@ -358,7 +395,8 @@ class SimulationEngine(
         secondaryId: String?,
         medkits: Int,
         traps: Int,
-        difficulty: DifficultyLevel
+        difficulty: DifficultyLevel,
+        kills: Int = 0
     ) {
         synchronized(lock) {
             val save = savedRuns.firstOrNull { it.slotId == slotId } ?: return
@@ -367,8 +405,13 @@ class SimulationEngine(
             backStack.clear()
             settings = settings.copy(difficulty = difficulty)
             resetRunData(initialCredits = save.credits, startWave = save.wave)
+            totalKills = kills.coerceAtLeast(0)
             maxHp = save.maxHp.toFloat().coerceAtLeast(100f)
             hp = save.hp.toFloat().coerceIn(25f, maxHp)
+            val inferredHpUpgrades = ((maxHp - 100f) / 25f).toInt().coerceIn(0, MedicalItemType.MAX_HP_UPGRADE.maxPurchases)
+            if (inferredHpUpgrades > 0) {
+                medicalPurchases[MedicalItemType.MAX_HP_UPGRADE] = inferredHpUpgrades
+            }
             val pDef = GameCatalog.getWeapon(primaryId)
             val pState = WeaponState(pDef.id, 1, pDef.magSize, pDef.maxReserve)
             primaryWeapon = pState
@@ -540,8 +583,16 @@ class SimulationEngine(
 
     // --- Real-time Input ---
     fun setMoveInput(x: Float, z: Float) {
-        moveX = x.coerceIn(-1f, 1f)
-        moveZ = z.coerceIn(-1f, 1f)
+        if (x == 0f && z == 0f) {
+            moveX = 0f
+            moveZ = 0f
+            return
+        }
+        synchronized(lock) {
+            if (isPaused || screen != AppScreen.GAMEPLAY) return
+            moveX = x.coerceIn(-1f, 1f)
+            moveZ = z.coerceIn(-1f, 1f)
+        }
     }
 
     fun addLookDelta(deltaYawRad: Float, deltaPitchRad: Float) {
@@ -559,8 +610,11 @@ class SimulationEngine(
     }
 
     fun setSprinting(active: Boolean) {
-        sprintInput = active
-        if (active) adsInput = false
+        synchronized(lock) {
+            if (isPaused || screen != AppScreen.GAMEPLAY) return
+            sprintInput = active
+            if (active) adsInput = false
+        }
     }
 
     fun setAds(active: Boolean) {
@@ -581,13 +635,39 @@ class SimulationEngine(
 
     fun triggerReload() {
         synchronized(lock) {
-            if (isPaused || screen != AppScreen.GAMEPLAY || isReloading) return
+            if (isPaused || screen != AppScreen.GAMEPLAY) return
             val weap = activeWeaponState() ?: return
             val def = GameCatalog.getWeapon(weap.defId)
+            // Active Tactical Reload sweet-spot check!
+            if (isReloading) {
+                if (activeReloadAttempted) return
+                val prog = (1f - (reloadTimer / reloadTotalSec.coerceAtLeast(0.1f))).coerceIn(0f, 1f)
+                activeReloadAttempted = true
+                if (prog in 0.42f..0.72f) {
+                    isReloading = false
+                    reloadTimer = 0f
+                    val needed = def.magSize - weap.ammoInMag
+                    val take = needed.coerceAtMost(weap.reserveAmmo)
+                    setActiveWeaponState(weap.copy(ammoInMag = weap.ammoInMag + take, reserveAmmo = weap.reserveAmmo - take))
+                    isMagOverclocked = true
+                    audio?.playActiveReloadSuccess()
+                    showToast("PERFECT RELOAD // +20% DMG MAG")
+                    rebuildRenderFrame()
+                    emitSnapshot()
+                } else {
+                    audio?.playUiClick()
+                    showToast("RELOAD SYNC MISSED")
+                    emitSnapshot()
+                }
+                return
+            }
             if (weap.ammoInMag >= def.magSize || weap.reserveAmmo <= 0) return
             isReloading = true
+            activeReloadAttempted = false
+            isMagOverclocked = false
             adsInput = false
-            reloadTimer = GameCatalog.effectiveReloadSec(def, reloadUpgradeLevel)
+            reloadTotalSec = GameCatalog.effectiveReloadSec(def, reloadUpgradeLevel)
+            reloadTimer = reloadTotalSec
             audio?.playReload()
             emitSnapshot()
         }
@@ -597,11 +677,141 @@ class SimulationEngine(
         synchronized(lock) {
             if (isPaused || screen != AppScreen.GAMEPLAY) return
             if (secondaryWeapon == null) return
-            activeSlotIndex = if (activeSlotIndex == 0) 1 else 0
+            selectWeaponSlot(if (activeSlotIndex == 0) 1 else 0)
+        }
+    }
+
+    fun selectWeaponSlot(slotIndex: Int) {
+        synchronized(lock) {
+            if (isPaused || screen != AppScreen.GAMEPLAY) return
+            val clamped = if (slotIndex == 1 && secondaryWeapon != null) 1 else 0
+            if (activeSlotIndex == clamped) return
+            activeSlotIndex = clamped
             isReloading = false
+            activeReloadAttempted = false
+            isMagOverclocked = false
             adsInput = false
             reloadTimer = 0f
+            swapAnimTimer = 0.24f
             audio?.playUiClick()
+            rebuildRenderFrame()
+            emitSnapshot()
+        }
+    }
+
+    fun triggerDash() {
+        synchronized(lock) {
+            if (isPaused || screen != AppScreen.GAMEPLAY) return
+            if (dashCooldown > 0f || dashTimer > 0f || stamina < 0.30f) return
+            stamina = (stamina - 0.35f).coerceAtLeast(0f)
+            val fwdX = sin(yaw)
+            val fwdZ = -cos(yaw)
+            val rightX = cos(yaw)
+            val rightZ = sin(yaw)
+            val len = sqrt(moveX * moveX + moveZ * moveZ)
+            if (len > 0.15f) {
+                val nx = moveX / len
+                val nz = moveZ / len
+                val dx = rightX * nx + fwdX * (-nz)
+                val dz = rightZ * nx + fwdZ * (-nz)
+                val dLen = sqrt(dx * dx + dz * dz).coerceAtLeast(0.01f)
+                dashDirX = dx / dLen
+                dashDirZ = dz / dLen
+            } else {
+                dashDirX = fwdX
+                dashDirZ = fwdZ
+            }
+            dashTimer = dashDuration
+            dashCooldown = dashCooldownMax
+            invulnTimer = 0.26f
+            adsInput = false
+            screenShake = maxOf(screenShake, 0.14f)
+            audio?.playDash()
+            rebuildRenderFrame()
+            emitSnapshot()
+        }
+    }
+
+    fun triggerMeleeShove() {
+        synchronized(lock) {
+            if (isPaused || screen != AppScreen.GAMEPLAY || meleeCooldown > 0f) return
+            meleeCooldown = meleeCooldownMax
+            meleeSwingTimer = 0.28f
+            audio?.playMeleeShove()
+            screenShake = maxOf(screenShake, 0.20f)
+            val walls = map.activeSolidObstacles(includeBarricades = false)
+            val fwdX = sin(yaw)
+            val fwdZ = -cos(yaw)
+            var hitAny = false
+            for (e in enemies.toList()) {
+                val dx = e.x - px
+                val dz = e.z - pz
+                val d = sqrt(dx * dx + dz * dz)
+                if (d <= 2.95f && CollisionSystem.hasLineOfSight(px, 1.2f, pz, e.x, 1.1f, e.z, walls)) {
+                    val dot = if (d > 0.05f) (dx * fwdX + dz * fwdZ) / d else 1f
+                    if (dot > 0.20f || d < 1.3f) {
+                        hitAny = true
+                        val nx = if (d > 0.05f) dx / d else fwdX
+                        val nz = if (d > 0.05f) dz / d else fwdZ
+                        val (kx, kz) = CollisionSystem.resolveCircleXZ(
+                            e.x + nx * 1.45f,
+                            e.z + nz * 1.45f,
+                            e.type.radius,
+                            walls
+                        )
+                        e.x = kx
+                        e.z = kz
+                        val dmg = 42f
+                        e.hp -= dmg
+                        e.stunTimer = maxOf(e.stunTimer, 0.95f)
+                        e.hitFlash = 1f
+                        spawnSparks(e.x, 1.15f, e.z, 0.45f, 0.92f, 1.0f, 5)
+                        spawnFloatingDamage(e.x, e.type.height * 0.8f, e.z, dmg.toInt(), isCrit = false, isSupport = true, label = "SHOVE")
+                        if (e.hp <= 0f) handleEnemyDefeated(e, method = "MELEE")
+                    }
+                }
+            }
+            val boss = activeBoss
+            if (boss != null && dist2(px, pz, boss.x, boss.z) <= boss.type.radius + 2.5f &&
+                CollisionSystem.hasLineOfSight(px, 1.2f, pz, boss.x, 1.4f, boss.z, walls)
+            ) {
+                hitAny = true
+                boss.hp -= 35f
+                boss.hitFlash = 0.85f
+                spawnSparks(boss.x, 1.4f, boss.z, 0.45f, 0.92f, 1.0f, 6)
+                spawnFloatingDamage(boss.x, boss.type.height * 0.65f, boss.z, 35, isCrit = false, isSupport = true, label = "SHOVE")
+                if (boss.hp <= 0f) handleBossDefeated(boss)
+            }
+            if (hitAny) hitMarkerAlpha = 0.9f
+            rebuildRenderFrame()
+            emitSnapshot()
+        }
+    }
+
+    fun triggerThrowGrenade() {
+        synchronized(lock) {
+            if (isPaused || screen != AppScreen.GAMEPLAY || grenadeCount <= 0) return
+            grenadeCount--
+            val cosP = cos(pitch)
+            val vx = sin(yaw) * cosP * 11.5f + velX * 0.35f
+            val vy = (sin(pitch) * 7.5f + 4.2f).coerceIn(2.0f, 8.5f)
+            val vz = -cos(yaw) * cosP * 11.5f + velZ * 0.35f
+            val (gx, gz) = resolveForwardPlacement(0.6f, 0.18f, includeBarricades = false)
+            grenades.add(
+                ThrownGrenade(
+                    x = gx,
+                    y = 1.45f,
+                    z = gz,
+                    vx = vx,
+                    vy = vy,
+                    vz = vz,
+                    timer = 0.85f,
+                    maxTimer = 0.85f
+                )
+            )
+            audio?.playGrenadeThrow()
+            showToast("CRYO-EMP THROWN")
+            rebuildRenderFrame()
             emitSnapshot()
         }
     }
@@ -609,7 +819,7 @@ class SimulationEngine(
     fun triggerUseMedkit() {
         synchronized(lock) {
             if (isPaused || screen != AppScreen.GAMEPLAY) return
-            if (medkitCount <= 0 || hp >= maxHp) return
+            if (medkitCount <= 0 || (hp >= maxHp && !toxicExposed)) return
             medkitCount--
             hp = (hp + 50f).coerceAtMost(maxHp)
             toxicExposed = false
@@ -624,9 +834,7 @@ class SimulationEngine(
             if (isPaused || screen != AppScreen.GAMEPLAY) return
             if (trapCount <= 0) return
             trapCount--
-            val tx = px + sin(yaw) * 2.2f
-            val tz = pz - cos(yaw) * 2.2f
-            val (rx, rz) = CollisionSystem.resolveCircleXZ(tx, tz, 0.6f, map.activeSolidObstacles())
+            val (rx, rz) = resolveForwardPlacement(2.2f, 0.6f, includeBarricades = true)
             hazards.add(HazardZone(rx, rz, 2.3f, kind = 3, timer = 22f, maxTimer = 22f))
             audio?.playDoorOpen()
             showToast("ELECTRIC TRAP DEPLOYED")
@@ -634,76 +842,94 @@ class SimulationEngine(
         }
     }
 
+    private fun resolveOffsetPlacement(ox: Float, oz: Float, radius: Float, includeBarricades: Boolean): Pair<Float, Float> {
+        val obstacles = map.activeSolidObstacles(includeBarricades = includeBarricades)
+        val dist = sqrt(ox * ox + oz * oz)
+        val safeDist = if (dist > 0.01f) {
+            val wallDist = CollisionSystem.nearestWallDistance(
+                px, 1.0f, pz,
+                ox / dist, 0f, oz / dist,
+                dist,
+                obstacles
+            )
+            if (wallDist < dist) (wallDist - radius - 0.12f).coerceAtLeast(0f) else dist
+        } else {
+            0f
+        }
+        val tx = if (dist > 0.01f) px + (ox / dist) * safeDist else px
+        val tz = if (dist > 0.01f) pz + (oz / dist) * safeDist else pz
+        return CollisionSystem.resolveCircleXZ(tx, tz, radius, obstacles)
+    }
+
+    private fun resolveForwardPlacement(dist: Float, radius: Float, includeBarricades: Boolean): Pair<Float, Float> {
+        return resolveOffsetPlacement(sin(yaw) * dist, -cos(yaw) * dist, radius, includeBarricades)
+    }
+
+    private sealed class InteractTarget {
+        data class Door(val door: com.example.world.InteractiveDoor) : InteractTarget()
+        data class Objective(val obj: com.example.world.ObjectiveNode) : InteractTarget()
+        data class Barricade(val bar: com.example.world.BarricadeSlot) : InteractTarget()
+        data class Resupply(val station: com.example.world.ResupplyStation) : InteractTarget()
+        data class AmmoStation(val unit: DefenseUnit) : InteractTarget()
+        data class TurretRefill(val unit: DefenseUnit) : InteractTarget()
+    }
+
+    private fun findNearestInteractable(): InteractTarget? {
+        for (d in map.doors) {
+            if (!d.isOpen && dist2(px, pz, d.box.centerX, d.box.centerZ) < 3.8f) {
+                return InteractTarget.Door(d)
+            }
+        }
+        for (obj in map.objectives) {
+            if (!obj.completed && dist2(px, pz, obj.x, obj.z) < 3.4f) {
+                return InteractTarget.Objective(obj)
+            }
+        }
+        for (b in map.barricades) {
+            if (b.hp < b.maxHp && CollisionSystem.pointToAabbDistanceXZ(px, pz, b.box) < 2.6f) {
+                return InteractTarget.Barricade(b)
+            }
+        }
+        for (s in map.resupplyStations) {
+            if (s.usesLeft > 0 && s.cooldownSec <= 0f && dist2(px, pz, s.x, s.z) < 3.0f) {
+                return InteractTarget.Resupply(s)
+            }
+        }
+        for (u in defenses) {
+            if (u.kind == 2 && u.usesLeft > 0 && dist2(px, pz, u.x, u.z) < 3.0f) {
+                return InteractTarget.AmmoStation(u)
+            }
+        }
+        for (u in defenses) {
+            if (u.kind == 0 && u.ammo < 120 && dist2(px, pz, u.x, u.z) < 3.0f) {
+                return InteractTarget.TurretRefill(u)
+            }
+        }
+        return null
+    }
+
     fun triggerInteract() {
         synchronized(lock) {
             if (isPaused || screen != AppScreen.GAMEPLAY) return
-
-            // 1. Check locked doors
-            for (d in map.doors) {
-                if (!d.isOpen && dist2(px, pz, d.box.centerX, d.box.centerZ) < 3.8f) {
+            when (val target = findNearestInteractable() ?: return) {
+                is InteractTarget.Door -> {
+                    val d = target.door
                     if (credits >= d.unlockCost) {
                         credits -= d.unlockCost
                         d.isOpen = true
                         audio?.playDoorOpen()
                         showToast("UNLOCKED: ${d.label}")
-                        emitSnapshot()
-                        return
                     } else {
                         showToast("NEED ${d.unlockCost} CR TO UNLOCK")
-                        emitSnapshot()
-                        return
                     }
                 }
-            }
-
-            // 2. Check barricades (build or repair)
-            for (b in map.barricades) {
-                if (b.hp < b.maxHp && dist2(px, pz, b.box.centerX, b.box.centerZ) < 3.4f) {
-                    val cost = if (b.isActive) 150 else 250
-                    if (credits >= cost) {
-                        credits -= cost
-                        b.hp = b.maxHp
-                        audio?.playDoorOpen()
-                        showToast("REINFORCED: ${b.label}")
-                        emitSnapshot()
-                        return
-                    }
-                }
-            }
-
-            // 3. Check facility resupply crates
-            for (s in map.resupplyStations) {
-                if (s.usesLeft > 0 && s.cooldownSec <= 0f && dist2(px, pz, s.x, s.z) < 3.0f) {
-                    s.usesLeft--
-                    s.cooldownSec = 10f
-                    refillAmmoAll()
-                    audio?.playPickup()
-                    showToast("RESUPPLIED // RESERVE AMMO FULL")
-                    emitSnapshot()
-                    return
-                }
-            }
-
-            // 4. Check deployed ammo stations
-            for (u in defenses) {
-                if (u.kind == 2 && u.usesLeft > 0 && dist2(px, pz, u.x, u.z) < 3.0f) {
-                    u.usesLeft--
-                    refillAmmoAll()
-                    audio?.playPickup()
-                    showToast("FIELD CRATE // AMMO REFILLED")
-                    emitSnapshot()
-                    return
-                }
-            }
-
-            // 5. Check environmental objectives
-            for (obj in map.objectives) {
-                if (!obj.completed && dist2(px, pz, obj.x, obj.z) < 3.4f) {
+                is InteractTarget.Objective -> {
+                    val obj = target.obj
                     obj.completed = true
                     obj.progress = 1f
                     credits += obj.rewardCredits
                     totalCreditsEarned += obj.rewardCredits
-                    // Completing relay A auto-unlocks Lab Blast Door!
+                    waveCreditsEarned += obj.rewardCredits
                     if (obj.id == "obj_relay_a") {
                         map.doors.firstOrNull { it.id == "door_lab" }?.isOpen = true
                     }
@@ -713,10 +939,59 @@ class SimulationEngine(
                     } else {
                         showAlert("OBJECTIVE COMPLETE: ${obj.label} (+${obj.rewardCredits} CR)")
                     }
-                    emitSnapshot()
-                    return
+                }
+                is InteractTarget.Barricade -> {
+                    val b = target.bar
+                    val cost = if (b.isActive) 150 else 250
+                    if (credits >= cost) {
+                        credits -= cost
+                        b.hp = b.maxHp
+                        // Push player cleanly outside barricade footprint so they never trap themselves
+                        val (rx, rz) = CollisionSystem.resolveCircleXZ(px, pz, 0.45f, map.activeSolidObstacles(includeBarricades = true))
+                        px = rx
+                        pz = rz
+                        audio?.playDoorOpen()
+                        showToast("REINFORCED: ${b.label}")
+                    } else {
+                        showToast("NEED $cost CR TO FORTIFY")
+                    }
+                }
+                is InteractTarget.Resupply -> {
+                    if (!needsAmmoRefill()) {
+                        showToast("AMMO ALREADY FULL")
+                    } else {
+                        val s = target.station
+                        s.usesLeft--
+                        s.cooldownSec = 10f
+                        refillAmmoAll()
+                        audio?.playPickup()
+                        showToast("RESUPPLIED // RESERVE AMMO FULL")
+                    }
+                }
+                is InteractTarget.AmmoStation -> {
+                    if (!needsAmmoRefill()) {
+                        showToast("AMMO ALREADY FULL")
+                    } else {
+                        val u = target.unit
+                        u.usesLeft--
+                        refillAmmoAll()
+                        audio?.playPickup()
+                        showToast("FIELD CRATE // AMMO REFILLED")
+                    }
+                }
+                is InteractTarget.TurretRefill -> {
+                    val cost = 250
+                    if (credits >= cost) {
+                        credits -= cost
+                        target.unit.ammo = 240
+                        audio?.playPickup()
+                        showToast("TURRET RELOADED (240 RDS)")
+                    } else {
+                        showToast("NEED $cost CR TO RELOAD TURRET")
+                    }
                 }
             }
+            emitSnapshot()
         }
     }
 
@@ -762,6 +1037,12 @@ class SimulationEngine(
                 primaryWeapon = chosen
             }
             isReloading = false
+            reloadTimer = 0f
+            activeReloadAttempted = false
+            isMagOverclocked = false
+            adsInput = false
+            adsBlend = 0f
+            rebuildRenderFrame()
             emitSnapshot()
         }
     }
@@ -772,7 +1053,12 @@ class SimulationEngine(
             val tmp = primaryWeapon
             primaryWeapon = sec
             secondaryWeapon = tmp
+            isReloading = false
+            reloadTimer = 0f
+            activeReloadAttempted = false
+            isMagOverclocked = false
             audio?.playUiClick()
+            rebuildRenderFrame()
             emitSnapshot()
         }
     }
@@ -781,7 +1067,12 @@ class SimulationEngine(
         synchronized(lock) {
             secondaryWeapon = null
             activeSlotIndex = 0
+            isReloading = false
+            reloadTimer = 0f
+            activeReloadAttempted = false
+            isMagOverclocked = false
             audio?.playUiClick()
+            rebuildRenderFrame()
             emitSnapshot()
         }
     }
@@ -812,6 +1103,11 @@ class SimulationEngine(
 
     fun buyAmmoRefillAll() {
         synchronized(lock) {
+            if (!needsAmmoRefill()) {
+                showToast("AMMO ALREADY FULL")
+                emitSnapshot()
+                return
+            }
             val cost = 240
             if (credits < cost) {
                 showToast("NEED $cost CR FOR AMMO")
@@ -864,6 +1160,19 @@ class SimulationEngine(
         synchronized(lock) {
             val bought = medicalPurchases[item] ?: 0
             if (bought >= item.maxPurchases) return
+            when (item) {
+                MedicalItemType.ADVANCED_MEDKIT -> if (hp >= maxHp && !toxicExposed) {
+                    showToast("HP ALREADY FULL")
+                    emitSnapshot()
+                    return
+                }
+                MedicalItemType.HEALTH_BOOSTER -> if (shield >= maxShield) {
+                    showToast("SHIELD ALREADY FULL")
+                    emitSnapshot()
+                    return
+                }
+                else -> {}
+            }
             val price = GameCatalog.medicalPrice(item, bought)
             if (credits < price) {
                 showToast("NEED $price CR")
@@ -911,9 +1220,7 @@ class SimulationEngine(
                         return
                     }
                     credits -= item.price
-                    val tx = px + sin(yaw) * 2.0f
-                    val tz = pz - cos(yaw) * 2.0f
-                    val (rx, rz) = CollisionSystem.resolveCircleXZ(tx, tz, 0.5f, map.activeSolidObstacles())
+                    val (rx, rz) = resolveForwardPlacement(2.0f, 0.5f, includeBarricades = true)
                     defenses.add(DefenseUnit(rx, rz, yaw, kind = 0, ammo = 240))
                     showToast("AUTOMATED TURRET DEPLOYED")
                 }
@@ -931,6 +1238,9 @@ class SimulationEngine(
                     }
                     credits -= item.price
                     target.hp = target.maxHp
+                    val (rx, rz) = CollisionSystem.resolveCircleXZ(px, pz, 0.45f, map.activeSolidObstacles(includeBarricades = true))
+                    px = rx
+                    pz = rz
                     showToast("${target.label} FORTIFIED")
                 }
                 DefenseItemType.SUPPORT_DRONE -> {
@@ -940,21 +1250,30 @@ class SimulationEngine(
                         return
                     }
                     credits -= item.price
-                    defenses.add(DefenseUnit(px + 1.1f, pz + 0.5f, yaw, kind = 1))
+                    val (rx, rz) = resolveOffsetPlacement(1.1f, 0.5f, 0.35f, includeBarricades = false)
+                    defenses.add(DefenseUnit(rx, rz, yaw, kind = 1))
                     showToast("SUPPORT DRONE ACTIVATED")
                 }
                 DefenseItemType.PORTABLE_SHIELD -> {
+                    if (shield >= maxShield) {
+                        showToast("ENERGY SHIELD ALREADY FULL")
+                        emitSnapshot()
+                        return
+                    }
                     credits -= item.price
                     shield = maxShield
                     showToast("ENERGY SHIELD CHARGED")
                 }
                 DefenseItemType.AMMO_STATION -> {
                     credits -= item.price
-                    val sx = px + sin(yaw) * 1.8f
-                    val sz = pz - cos(yaw) * 1.8f
-                    val (rx, rz) = CollisionSystem.resolveCircleXZ(sx, sz, 0.5f, map.activeSolidObstacles())
+                    val (rx, rz) = resolveForwardPlacement(1.8f, 0.5f, includeBarricades = true)
                     defenses.add(DefenseUnit(rx, rz, yaw, kind = 2, usesLeft = 4))
                     showToast("AMMO STATION DEPLOYED")
+                }
+                DefenseItemType.CRYO_EMP_CHARGE -> {
+                    credits -= item.price
+                    grenadeCount++
+                    showToast("CRYO-EMP CHARGE ADDED TO [G]")
                 }
             }
             audio?.playDoorOpen()
@@ -990,12 +1309,19 @@ class SimulationEngine(
             simTime += dt
             survivalTimeSec += dt
 
-            // Decay transient UI FX
+            // Decay transient UI FX & combat timers
             hitMarkerAlpha = (hitMarkerAlpha - dt * 4.5f).coerceAtLeast(0f)
             damageFlashAlpha = (damageFlashAlpha - dt * 3.0f).coerceAtLeast(0f)
-            recoilKick = (recoilKick - dt * 5.2f).coerceAtLeast(0f)
+            recoilKick = (recoilKick - dt * 5.6f).coerceAtLeast(0f)
+            recoilPitchOffset *= (1f - dt * 11f).coerceAtLeast(0f)
             muzzleFlash = (muzzleFlash - dt * 16f).coerceAtLeast(0f)
             screenShake = (screenShake - dt * 2.8f).coerceAtLeast(0f)
+            if (dashCooldown > 0f) dashCooldown = (dashCooldown - dt).coerceAtLeast(0f)
+            if (invulnTimer > 0f) invulnTimer = (invulnTimer - dt).coerceAtLeast(0f)
+            if (meleeCooldown > 0f) meleeCooldown = (meleeCooldown - dt).coerceAtLeast(0f)
+            if (meleeSwingTimer > 0f) meleeSwingTimer = (meleeSwingTimer - dt).coerceAtLeast(0f)
+            if (swapAnimTimer > 0f) swapAnimTimer = (swapAnimTimer - dt).coerceAtLeast(0f)
+            if (overchargeTimer > 0f) overchargeTimer = (overchargeTimer - dt).coerceAtLeast(0f)
             val arcIter = damageArcs.iterator()
             while (arcIter.hasNext()) {
                 val arc = arcIter.next()
@@ -1089,8 +1415,10 @@ class SimulationEngine(
             updateDefenses(dt)
             if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
 
-            // 7. Update hazard zones (toxic, slam, sonic, electric traps)
+            // 7. Update hazard zones & thrown cryo-EMP grenades
             updateHazards(dt)
+            if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
+            updateGrenades(dt)
             if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
 
             // 8. Update loot pickups & FX particles/tracers
@@ -1125,20 +1453,22 @@ class SimulationEngine(
         pendingLookYaw = 0f
         pendingLookPitch = 0f
 
-        val adsTarget = if (adsInput && !isReloading) 1f else 0f
+        val adsTarget = if (adsInput && !isReloading && dashTimer <= 0f) 1f else 0f
         adsBlend += (adsTarget - adsBlend) * (dt * 12f).coerceAtMost(1f)
 
         val len = sqrt(moveX * moveX + moveZ * moveZ)
         val nx = if (len > 1f) moveX / len else moveX
         val nz = if (len > 1f) moveZ / len else moveZ
 
-        val canSprint = sprintInput && !adsInput && stamina > 0.1f && len > 0.1f
-        val baseSpeed = if (canSprint) 6.6f else 4.6f
+        val canSprint = sprintInput && !adsInput && dashTimer <= 0f && stamina > 0.08f && len > 0.1f
+        isSprintingActive = canSprint
+        val overchargeMult = if (overchargeTimer > 0f) 1.24f else 1f
+        val baseSpeed = (if (canSprint) 6.6f else 4.65f) * overchargeMult
         val speed = baseSpeed * (1f - adsBlend * 0.30f)
         if (canSprint) {
             stamina = (stamina - dt * 0.28f).coerceAtLeast(0f)
-        } else {
-            stamina = (stamina + dt * 0.2f).coerceAtMost(1f)
+        } else if (dashTimer <= 0f) {
+            stamina = (stamina + dt * 0.24f).coerceAtMost(1f)
         }
 
         // Camera forward on XZ plane is (sin(yaw), -cos(yaw)), right is (cos(yaw), sin(yaw))
@@ -1147,15 +1477,28 @@ class SimulationEngine(
         val rightX = cos(yaw)
         val rightZ = sin(yaw)
 
-        val vx = (rightX * nx + fwdX * (-nz)) * speed
-        val vz = (rightZ * nx + fwdZ * (-nz)) * speed
-
         val obstacles = map.activeSolidObstacles(includeBarricades = true)
-        val (rx, rz) = CollisionSystem.resolveCircleXZ(px + vx * dt, pz + vz * dt, 0.42f, obstacles)
+        if (dashTimer > 0f) {
+            dashTimer = (dashTimer - dt).coerceAtLeast(0f)
+            val dashSpeed = 13.5f
+            velX = dashDirX * dashSpeed
+            velZ = dashDirZ * dashSpeed
+        } else {
+            val targetVx = (rightX * nx + fwdX * (-nz)) * speed
+            val targetVz = (rightZ * nx + fwdZ * (-nz)) * speed
+            // Smooth acceleration & crisp deceleration for weighty, fluid FPS locomotion
+            val accel = if (len > 0.08f) 14f else 16f
+            val blend = (dt * accel).coerceAtMost(1f)
+            velX += (targetVx - velX) * blend
+            velZ += (targetVz - velZ) * blend
+        }
+
+        val (rx, rz) = CollisionSystem.resolveCircleXZ(px + velX * dt, pz + velZ * dt, 0.42f, obstacles)
         px = rx
         pz = rz
 
-        if (len > 0.12f) {
+        val horizSpeed = sqrt(velX * velX + velZ * velZ)
+        if (horizSpeed > 0.35f && dashTimer <= 0f) {
             val stepRate = if (canSprint) 12.5f else (if (adsBlend > 0.5f) 6.2f else 8.8f)
             walkPhase += dt * stepRate
             footstepAccum += dt * (if (canSprint) 2.85f else (if (adsBlend > 0.5f) 1.35f else 1.95f))
@@ -1175,6 +1518,7 @@ class SimulationEngine(
             reloadTimer -= dt
             if (reloadTimer <= 0f) {
                 isReloading = false
+                activeReloadAttempted = false
                 val ws = activeWeaponState()
                 if (ws != null) {
                     val def = GameCatalog.getWeapon(ws.defId)
@@ -1186,17 +1530,22 @@ class SimulationEngine(
             return
         }
 
+        if (swapAnimTimer > 0.08f) return
+
         if (firingInput && fireCooldown <= 0f) {
             val ws = activeWeaponState() ?: return
             val def = GameCatalog.getWeapon(ws.defId)
-            if (ws.ammoInMag <= 0) {
+            val isOvercharged = overchargeTimer > 0f
+            if (!isOvercharged && ws.ammoInMag <= 0) {
                 if (ws.reserveAmmo > 0) triggerReload()
                 return
             }
 
-            // Fire!
-            setActiveWeaponState(ws.copy(ammoInMag = ws.ammoInMag - 1))
-            fireCooldown = 60f / def.rpm
+            // Fire! (Overcharge grants infinite ammo + 35% higher fire rate!)
+            val nextMag = if (isOvercharged) ws.ammoInMag else (ws.ammoInMag - 1)
+            setActiveWeaponState(ws.copy(ammoInMag = nextMag))
+            val rpmMult = if (isOvercharged) 1.35f else 1f
+            fireCooldown = 60f / (def.rpm * rpmMult)
             recoilKick = 1f
             muzzleFlash = 1f
             shotsFiredWave++
@@ -1204,6 +1553,27 @@ class SimulationEngine(
             val isArc = def.id == "xr9"
             val isHeavy = def.id == "ax50" || def.id == "m870"
             audio?.playShot(heavy = isHeavy, arc = isArc, weaponId = def.id)
+
+            // Forward unit ray matches rendered camera aimPitch BEFORE this shot's recoil kicks upward
+            val aimPitch = (pitch + recoilPitchOffset).coerceIn(-0.68f, 0.64f)
+            val cosP = cos(aimPitch)
+            val sinP = sin(aimPitch)
+            val baseDx = sin(yaw) * cosP
+            val baseDy = sinP
+            val baseDz = -cos(yaw) * cosP
+            val rightX = cos(yaw)
+            val rightZ = sin(yaw)
+            val upX = -sin(yaw) * sinP
+            val upY = cosP
+            val upZ = cos(yaw) * sinP
+
+            recoilPitchOffset = (recoilPitchOffset + when (def.id) {
+                "ax50" -> 0.055f
+                "m870" -> 0.042f
+                "xr9" -> 0.032f
+                "p226" -> 0.010f
+                else -> 0.014f
+            } * (1f - adsBlend * 0.4f)).coerceAtMost(0.09f)
             screenShake = maxOf(
                 screenShake,
                 when (def.id) {
@@ -1215,14 +1585,10 @@ class SimulationEngine(
                 }
             )
 
-            val dmgPerPellet = GameCatalog.effectiveDamage(def, ws.level, damageUpgradeLevel)
+            val overclockMult = if (isMagOverclocked) 1.20f else 1.0f
+            val dmgPerPellet = GameCatalog.effectiveDamage(def, ws.level, damageUpgradeLevel) * overclockMult
             val obstacles = map.activeSolidObstacles(includeBarricades = false)
 
-            // Forward unit ray
-            val cosP = cos(pitch)
-            val baseDx = sin(yaw) * cosP
-            val baseDy = sin(pitch)
-            val baseDz = -cos(yaw) * cosP
             val effSpread = def.spreadRad * (1f - adsBlend * 0.72f)
             val trWidth = when (def.id) {
                 "ax50" -> 0.092f
@@ -1230,24 +1596,24 @@ class SimulationEngine(
                 "m870" -> 0.040f
                 else -> 0.052f
             }
-            val (trR, trG, trB) = when (def.id) {
-                "xr9" -> Triple(0.28f, 0.96f, 1.0f)
-                "ax50" -> Triple(1.0f, 0.86f, 0.52f)
-                "p226" -> Triple(0.88f, 0.84f, 0.65f)
+            val (trR, trG, trB) = when {
+                isOvercharged -> Triple(1.0f, 0.90f, 0.26f)
+                isMagOverclocked -> Triple(0.32f, 0.96f, 0.92f)
+                def.id == "xr9" -> Triple(0.28f, 0.96f, 1.0f)
+                def.id == "ax50" -> Triple(1.0f, 0.86f, 0.52f)
+                def.id == "p226" -> Triple(0.88f, 0.84f, 0.65f)
                 else -> Triple(1.0f, 0.74f, 0.34f)
             }
 
             var anyHit = false
             var anyCrit = false
             var anyBossWeakpoint = false
-            val rightX = cos(yaw)
-            val rightZ = sin(yaw)
             for (p in 0 until def.pellets) {
                 val spreadX = (Random.nextFloat() * 2f - 1f) * effSpread
                 val spreadY = (Random.nextFloat() * 2f - 1f) * effSpread
-                val dx = baseDx + rightX * spreadX
-                val dy = baseDy + spreadY
-                val dz = baseDz + rightZ * spreadX
+                val dx = baseDx + rightX * spreadX + upX * spreadY
+                val dy = baseDy + upY * spreadY
+                val dz = baseDz + rightZ * spreadX + upZ * spreadY
                 val dLen = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
                 val rdx = dx / dLen
                 val rdy = dy / dLen
@@ -1377,6 +1743,18 @@ class SimulationEngine(
                     hitEnemy.hp -= dealt
                     hitEnemy.hitFlash = 1f
                     hitEnemy.stunTimer = maxOf(hitEnemy.stunTimer, if (def.id == "m870" || isHeadshot) 0.28f else 0.07f)
+                    // Subtle hit-reaction knockback on heavy/headshot impacts
+                    if (def.id == "m870" || def.id == "ax50" || isHeadshot) {
+                        val kb = if (def.id == "m870") 0.35f else 0.24f
+                        val (kx, kz) = CollisionSystem.resolveCircleXZ(
+                            hitEnemy.x + rdx * kb,
+                            hitEnemy.z + rdz * kb,
+                            hitEnemy.type.radius,
+                            obstacles
+                        )
+                        hitEnemy.x = kx
+                        hitEnemy.z = kz
+                    }
                     spawnFloatingDamage(
                         x = hx, y = hy + 0.16f, z = hz,
                         amount = dealt.toInt().coerceAtLeast(1),
@@ -1419,48 +1797,19 @@ class SimulationEngine(
             if (s.cooldownSec > 0f) s.cooldownSec = (s.cooldownSec - dt).coerceAtLeast(0f)
         }
 
-        // Compute nearest interactable prompt
-        var prompt: String? = null
-        for (d in map.doors) {
-            if (!d.isOpen && dist2(px, pz, d.box.centerX, d.box.centerZ) < 3.8f) {
-                prompt = "UNLOCK ${d.label} (${d.unlockCost} CR)"
-                break
+        // Compute nearest interactable prompt using exact same priority as triggerInteract()
+        interactionPrompt = when (val target = findNearestInteractable()) {
+            is InteractTarget.Door -> "UNLOCK ${target.door.label} (${target.door.unlockCost} CR)"
+            is InteractTarget.Objective -> "${target.obj.label} (+${target.obj.rewardCredits} CR)"
+            is InteractTarget.Barricade -> {
+                val cost = if (target.bar.isActive) 150 else 250
+                "FORTIFY ${target.bar.label} ($cost CR)"
             }
+            is InteractTarget.Resupply -> "RESUPPLY AMMO (${target.station.usesLeft} LEFT)"
+            is InteractTarget.AmmoStation -> "FIELD CRATE AMMO (${target.unit.usesLeft} LEFT)"
+            is InteractTarget.TurretRefill -> "RELOAD TURRET (${target.unit.ammo}/240 RDS · 250 CR)"
+            null -> null
         }
-        if (prompt == null) {
-            for (obj in map.objectives) {
-                if (!obj.completed && dist2(px, pz, obj.x, obj.z) < 3.4f) {
-                    prompt = "${obj.label} (+${obj.rewardCredits} CR)"
-                    break
-                }
-            }
-        }
-        if (prompt == null) {
-            for (b in map.barricades) {
-                if (b.hp < b.maxHp && dist2(px, pz, b.box.centerX, b.box.centerZ) < 3.4f) {
-                    val cost = if (b.isActive) 150 else 250
-                    prompt = "FORTIFY ${b.label} ($cost CR)"
-                    break
-                }
-            }
-        }
-        if (prompt == null) {
-            for (s in map.resupplyStations) {
-                if (s.usesLeft > 0 && s.cooldownSec <= 0f && dist2(px, pz, s.x, s.z) < 3.0f) {
-                    prompt = "RESUPPLY AMMO (${s.usesLeft} LEFT)"
-                    break
-                }
-            }
-        }
-        if (prompt == null) {
-            for (u in defenses) {
-                if (u.kind == 2 && u.usesLeft > 0 && dist2(px, pz, u.x, u.z) < 3.0f) {
-                    prompt = "FIELD CRATE AMMO (${u.usesLeft} LEFT)"
-                    break
-                }
-            }
-        }
-        interactionPrompt = prompt
     }
 
     private fun startWave(waveNum: Int, forceHorde: Boolean) {
@@ -1469,6 +1818,17 @@ class SimulationEngine(
         waveCreditsEarned = 0
         shotsFiredWave = 0
         shotsHitWave = 0
+        isReloading = false
+        reloadTimer = 0f
+        activeReloadAttempted = false
+        swapAnimTimer = 0f
+        dashTimer = 0f
+        sprintInput = false
+        isSprintingActive = false
+        adsInput = false
+        adsBlend = 0f
+        recoilPitchOffset = 0f
+        recoilKick = 0f
         enemies.clear()
         hazards.removeAll { it.kind != 3 } // Keep player electric traps
         map.respawnBarrels()
@@ -1483,13 +1843,14 @@ class SimulationEngine(
             hordeTimeRemaining = 0f
 
             val hpScale = (1f + (waveNum / 5 - 1) * 0.35f) * settings.difficulty.hpMult
-            val spawnX = 0f
             val labOpen = map.doors.firstOrNull { it.id == "door_lab" }?.isOpen == true
+            val spawnX = if (labOpen) 0f else (if (px > 0f) -7.2f else 7.2f)
             val spawnZ = if (labOpen) -14f else -5.2f
+            val (rx, rz) = CollisionSystem.resolveCircleXZ(spawnX, spawnZ, bossType.radius, map.activeSolidObstacles(includeBarricades = false))
             activeBoss = BossEntity(
                 type = bossType,
-                x = spawnX,
-                z = spawnZ,
+                x = rx,
+                z = rz,
                 yaw = 0f,
                 hp = bossType.baseHp * hpScale,
                 maxHp = bossType.baseHp * hpScale
@@ -1560,10 +1921,13 @@ class SimulationEngine(
 
         val hpScale = (1f + (wave - 1) * 0.15f) * settings.difficulty.hpMult
         val maxH = type.baseHp * hpScale
+        val rawX = sp.x + (Random.nextFloat() - 0.5f) * 1.4f
+        val rawZ = sp.z + (Random.nextFloat() - 0.5f) * 1.4f
+        val (sx, sz) = CollisionSystem.resolveCircleXZ(rawX, rawZ, type.radius, map.activeSolidObstacles(includeBarricades = false))
         enemies.add(
             EnemyEntity(
-                x = sp.x + (Random.nextFloat() - 0.5f) * 1.4f,
-                z = sp.z + (Random.nextFloat() - 0.5f) * 1.4f,
+                x = sx,
+                z = sz,
                 yaw = 0f,
                 type = type,
                 hp = maxH,
@@ -1623,16 +1987,24 @@ class SimulationEngine(
             val spdScale = (1f + (wave - 1) * 0.03f) * settings.difficulty.speedMult
             val moveStep = e.type.baseSpeed * spdScale * dt
 
-            // Check barricade blocking
+            // Check accurate AABB barricade blocking using opposite-side axis test
             var blockedByBarricade = false
             for (b in map.barricades) {
-                if (b.isActive && dist2(e.x, e.z, b.box.centerX, b.box.centerZ) < 1.9f) {
-                    blockedByBarricade = true
-                    if (e.attackCooldown <= 0f) {
-                        b.hp = (b.hp - e.type.damage * 4.5f).coerceAtLeast(0f)
-                        e.attackCooldown = 1.0f
+                if (b.isActive && CollisionSystem.pointToAabbDistanceXZ(e.x, e.z, b.box) < e.type.radius + 0.55f) {
+                    val bar = b.box
+                    val oppositeSide = if (bar.width < bar.depth) {
+                        (e.x - bar.centerX) * (px - bar.centerX) < 0f
+                    } else {
+                        (e.z - bar.centerZ) * (pz - bar.centerZ) < 0f
                     }
-                    break
+                    if (oppositeSide) {
+                        blockedByBarricade = true
+                        if (e.attackCooldown <= 0f) {
+                            b.hp = (b.hp - e.type.damage * 4.5f).coerceAtLeast(0f)
+                            e.attackCooldown = 1.0f
+                        }
+                        break
+                    }
                 }
             }
 
@@ -1656,6 +2028,10 @@ class SimulationEngine(
                 e.toxicDropTimer -= dt
                 if (e.toxicDropTimer <= 0f) {
                     e.toxicDropTimer = 7.5f
+                    if (hazards.count { it.kind == 0 } >= 8) {
+                        val oldestIdx = hazards.indexOfFirst { it.kind == 0 }
+                        if (oldestIdx >= 0) hazards.removeAt(oldestIdx)
+                    }
                     hazards.add(HazardZone(e.x, e.z, 1.8f, kind = 0, timer = 6.5f, maxTimer = 6.5f))
                 }
             }
@@ -1681,6 +2057,11 @@ class SimulationEngine(
         val dirX = dx / dist
         val dirZ = dz / dist
         val walls = map.activeSolidObstacles(includeBarricades = false)
+        var doorHash = 17
+        for (d in map.doors) {
+            doorHash = doorHash * 31 + if (d.isOpen) 1 else 0
+        }
+        navGrid.updateFlowField(px, pz, walls, doorHash)
 
         // Active bull-rush charge movement (Charger / Overlord)
         if (boss.chargeTimer > 0f) {
@@ -1694,7 +2075,7 @@ class SimulationEngine(
             )
             boss.x = rx
             boss.z = rz
-            if (dist2(boss.x, boss.z, px, pz) < boss.type.radius + 0.8f && boss.attackCooldown <= 0f) {
+            if (dist2(boss.x, boss.z, px, pz) < boss.type.radius + 0.8f && boss.attackCooldown <= 0f && invulnTimer <= 0f) {
                 applyDamageToPlayer(28f * settings.difficulty.dmgMult, boss.x, boss.z)
                 screenShake = 0.68f
                 boss.attackCooldown = 1.0f
@@ -1707,7 +2088,7 @@ class SimulationEngine(
         if (boss.telegraphTimer > 0f) {
             boss.telegraphTimer -= dt
             boss.yaw = atan2(dirX, dirZ)
-            if (boss.pendingAbility == 2) {
+            if (boss.pendingAbility == 2 && boss.telegraphTimer > boss.telegraphMax * 0.45f) {
                 boss.chargeDirX = dirX
                 boss.chargeDirZ = dirZ
             }
@@ -1717,13 +2098,16 @@ class SimulationEngine(
             return
         }
 
-        // Advance toward player
-        boss.yaw = atan2(dirX, dirZ)
+        // Advance toward player using BFS flow-field pathfinding so bosses never stick behind pillars/walls
+        val steer = navGrid.getSteeringDirection(boss.x, boss.z, px, pz)
+        val moveXDir = steer.first
+        val moveZDir = steer.second
+        boss.yaw = atan2(moveXDir, moveZDir)
         val speed = boss.type.speed * (1f + (boss.phase - 1) * 0.14f)
         if (dist > boss.type.radius + 1.0f) {
             val (rx, rz) = CollisionSystem.resolveCircleXZ(
-                boss.x + dirX * speed * dt,
-                boss.z + dirZ * speed * dt,
+                boss.x + moveXDir * speed * dt,
+                boss.z + moveZDir * speed * dt,
                 boss.type.radius,
                 walls
             )
@@ -1749,6 +2133,13 @@ class SimulationEngine(
             if (boss.pendingAbility == 2) {
                 boss.chargeDirX = dirX
                 boss.chargeDirZ = dirZ
+            } else if (boss.pendingAbility == 3) {
+                // Lock toxic hazard warning onto the player's current spot so dodging feels fair
+                boss.telegraphTargetX = px
+                boss.telegraphTargetZ = pz
+            } else {
+                boss.telegraphTargetX = boss.x
+                boss.telegraphTargetZ = boss.z
             }
             boss.abilityTimer = (4.8f - boss.phase * 0.6f).coerceAtLeast(2.6f)
             audio?.playTelegraphCue(boss.pendingAbility)
@@ -1767,9 +2158,8 @@ class SimulationEngine(
             1 -> { // Sonic Pulse (alert/push wave)
                 screenShake = maxOf(screenShake, 0.42f)
                 hazards.add(HazardZone(boss.x, boss.z, 7.2f, kind = 2, timer = 0.75f, maxTimer = 0.75f))
-                if (dist2(boss.x, boss.z, px, pz) < 7.2f) {
+                if (dist2(boss.x, boss.z, px, pz) < 7.2f && invulnTimer <= 0f) {
                     applyDamageToPlayer(14f * settings.difficulty.dmgMult, boss.x, boss.z)
-                    // Push player slightly away
                     val dx = px - boss.x
                     val dz = pz - boss.z
                     val d = sqrt(dx * dx + dz * dz).coerceAtLeast(0.1f)
@@ -1783,28 +2173,44 @@ class SimulationEngine(
                     pz = rz
                 }
             }
-            2 -> { // Bull Rush charge
-                boss.chargeDirX = dirX
-                boss.chargeDirZ = dirZ
+            2 -> { // Bull Rush charge follows direction locked during telegraph windup
+                if (boss.chargeDirX == 0f && boss.chargeDirZ == 0f) {
+                    boss.chargeDirX = dirX
+                    boss.chargeDirZ = dirZ
+                }
                 boss.chargeTimer = 1.15f
             }
-            3 -> { // Toxic hazard pools
-                hazards.add(HazardZone(px, pz, 2.8f, kind = 0, timer = 9.0f, maxTimer = 9.0f))
-                hazards.add(HazardZone(boss.x + dirX * 2.5f, boss.z + dirZ * 2.5f, 2.4f, kind = 0, timer = 8.0f, maxTimer = 8.0f))
+            3 -> { // Toxic hazard pools at the telegraphed spot + near boss, kept clear of walls & capped at 8
+                val walls = map.activeSolidObstacles(includeBarricades = false)
+                val (tx1, tz1) = CollisionSystem.resolveCircleXZ(boss.telegraphTargetX, boss.telegraphTargetZ, 0.6f, walls)
+                val (tx2, tz2) = CollisionSystem.resolveCircleXZ(boss.x + dirX * 2.5f, boss.z + dirZ * 2.5f, 0.6f, walls)
+                val poolSpecs = listOf(Triple(tx1, tz1, 2.8f to 9.0f), Triple(tx2, tz2, 2.4f to 8.0f))
+                for ((hx, hz, shape) in poolSpecs) {
+                    val toxicCount = hazards.count { it.kind == 0 }
+                    if (toxicCount >= 8) {
+                        val oldestIdx = hazards.indexOfFirst { it.kind == 0 }
+                        if (oldestIdx >= 0) hazards.removeAt(oldestIdx)
+                    }
+                    hazards.add(HazardZone(hx, hz, shape.first, kind = 0, timer = shape.second, maxTimer = shape.second))
+                }
             }
         }
     }
 
     private fun updateDefenses(dt: Float) {
+        val losWalls = map.activeSolidObstacles(includeBarricades = false)
         for (u in defenses) {
             u.animPhase += dt * 4f
             if (u.kind == 2) continue // Ammo station is passive
             if (u.kind == 1) {
-                // Support drone orbits player
+                // Support drone orbits player while staying clear of solid walls
                 val targetX = px + cos(simTime * 1.1f) * 1.8f
                 val targetZ = pz + sin(simTime * 1.1f) * 1.8f
-                u.x += (targetX - u.x) * (dt * 4f).coerceAtMost(1f)
-                u.z += (targetZ - u.z) * (dt * 4f).coerceAtMost(1f)
+                val nx = u.x + (targetX - u.x) * (dt * 4f).coerceAtMost(1f)
+                val nz = u.z + (targetZ - u.z) * (dt * 4f).coerceAtMost(1f)
+                val (rx, rz) = CollisionSystem.resolveCircleXZ(nx, nz, 0.35f, losWalls)
+                u.x = rx
+                u.z = rz
             }
             if (u.fireCooldown > 0f) {
                 u.fireCooldown -= dt
@@ -1812,35 +2218,139 @@ class SimulationEngine(
             }
             if (u.kind == 0 && u.ammo <= 0) continue
 
-            // Find closest threat (boss or enemy)
+            val fireY = if (u.kind == 1) 2.0f else 1.25f
             val boss = activeBoss
-            if (boss != null && dist2(u.x, u.z, boss.x, boss.z) < 16f) {
+            if (boss != null && dist2(u.x, u.z, boss.x, boss.z) < 16f &&
+                CollisionSystem.hasLineOfSight(u.x, fireY, u.z, boss.x, 1.4f, boss.z, losWalls)
+            ) {
                 u.yaw = atan2(boss.x - u.x, boss.z - u.z)
                 val dmg = if (u.kind == 0) 20f else 14f
                 boss.hp -= dmg
                 boss.hitFlash = 0.7f
                 u.fireCooldown = if (u.kind == 0) 0.28f else 0.42f
-                if (u.kind == 0) u.ammo--
+                if (u.kind == 0) {
+                    u.ammo--
+                    if (u.ammo == 0) showToast("TURRET EMPTY — [E] TO RELOAD")
+                }
                 spawnFloatingDamage(boss.x, boss.type.height * 0.72f, boss.z, dmg.toInt(), isCrit = false, isSupport = true, label = null)
-                tracers.add(TracerFx(u.x, 1.4f, u.z, boss.x, 1.4f, boss.z, 0.4f, 0.9f, 0.55f, 0.08f, 0.08f))
+                tracers.add(TracerFx(u.x, fireY, u.z, boss.x, 1.4f, boss.z, 0.4f, 0.9f, 0.55f, 0.08f, 0.08f))
                 if (boss.hp <= 0f) {
                     handleBossDefeated(boss)
                     if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
                 }
             } else {
-                val target = enemies.minByOrNull { dist2(u.x, u.z, it.x, it.z) }
-                if (target != null && dist2(u.x, u.z, target.x, target.z) < 15f) {
+                val target = enemies
+                    .filter {
+                        dist2(u.x, u.z, it.x, it.z) < 15f &&
+                            CollisionSystem.hasLineOfSight(u.x, fireY, u.z, it.x, 1.1f, it.z, losWalls)
+                    }
+                    .minByOrNull { dist2(u.x, u.z, it.x, it.z) }
+                if (target != null) {
                     u.yaw = atan2(target.x - u.x, target.z - u.z)
                     val dmg = if (u.kind == 0) 22f else 16f
                     target.hp -= dmg
                     target.hitFlash = 0.7f
                     u.fireCooldown = if (u.kind == 0) 0.26f else 0.4f
-                    if (u.kind == 0) u.ammo--
+                    if (u.kind == 0) {
+                        u.ammo--
+                        if (u.ammo == 0) showToast("TURRET EMPTY — [E] TO RELOAD")
+                    }
                     spawnFloatingDamage(target.x, target.type.height * 0.78f, target.z, dmg.toInt(), isCrit = false, isSupport = true, label = null)
-                    tracers.add(TracerFx(u.x, 1.2f, u.z, target.x, 1.1f, target.z, 0.4f, 0.9f, 0.55f, 0.08f, 0.08f))
+                    tracers.add(TracerFx(u.x, fireY, u.z, target.x, 1.1f, target.z, 0.4f, 0.9f, 0.55f, 0.08f, 0.08f))
                     if (target.hp <= 0f) handleEnemyDefeated(target, method = if (u.kind == 0) "TURRET" else "DRONE")
                 }
             }
+        }
+    }
+
+    private fun updateGrenades(dt: Float) {
+        val walls = map.activeSolidObstacles(includeBarricades = false)
+        val iter = grenades.iterator()
+        while (iter.hasNext()) {
+            val g = iter.next()
+            g.timer -= dt
+            g.spin += dt * 10f
+            g.vy -= 14.5f * dt
+            val nextX = g.x + g.vx * dt
+            val nextZ = g.z + g.vz * dt
+            val (rx, rz) = CollisionSystem.resolveCircleXZ(nextX, nextZ, 0.16f, walls)
+            if (kotlin.math.abs(rx - nextX) > 0.02f) g.vx = -g.vx * 0.45f
+            if (kotlin.math.abs(rz - nextZ) > 0.02f) g.vz = -g.vz * 0.45f
+            g.x = rx
+            g.z = rz
+            g.y += g.vy * dt
+            if (g.y < 0.16f) {
+                g.y = 0.16f
+                if (kotlin.math.abs(g.vy) > 1.2f) {
+                    g.vy = -g.vy * 0.40f
+                    g.vx *= 0.65f
+                    g.vz *= 0.65f
+                } else {
+                    g.vy = 0f
+                    g.vx *= 0.78f
+                    g.vz *= 0.78f
+                }
+            }
+            if (g.timer <= 0f) {
+                iter.remove()
+                detonateGrenade(g.x, g.z)
+                if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
+            }
+        }
+    }
+
+    private fun detonateGrenade(gx: Float, gz: Float) {
+        val radius = 5.0f
+        hazards.add(HazardZone(gx, gz, radius, kind = 4, timer = 0.62f, maxTimer = 0.62f))
+        screenShake = maxOf(screenShake, 0.46f)
+        audio?.playPlasmaExplosion()
+        spawnSparks(gx, 0.6f, gz, 0.28f, 0.94f, 1.0f, 16)
+
+        val walls = map.activeSolidObstacles(includeBarricades = false)
+        val dmg = 125f + wave * 10f
+        val hitList = enemies.filter {
+            dist2(it.x, it.z, gx, gz) <= radius &&
+                CollisionSystem.hasLineOfSight(gx, 0.6f, gz, it.x, 1.0f, it.z, walls)
+        }
+        for (e in hitList) {
+            e.hp -= dmg
+            e.stunTimer = maxOf(e.stunTimer, 2.2f)
+            e.hitFlash = 1f
+            val dx = e.x - gx
+            val dz = e.z - gz
+            val d = sqrt(dx * dx + dz * dz).coerceAtLeast(0.1f)
+            val (kx, kz) = CollisionSystem.resolveCircleXZ(
+                e.x + (dx / d) * 1.1f,
+                e.z + (dz / d) * 1.1f,
+                e.type.radius,
+                walls
+            )
+            e.x = kx
+            e.z = kz
+            spawnFloatingDamage(e.x, e.type.height * 0.8f, e.z, dmg.toInt(), isCrit = true, isSupport = true, label = "EMP")
+            if (e.hp <= 0f) handleEnemyDefeated(e, method = "EMP", isCrit = true)
+        }
+        val boss = activeBoss
+        if (boss != null && dist2(boss.x, boss.z, gx, gz) <= radius + boss.type.radius &&
+            CollisionSystem.hasLineOfSight(gx, 0.6f, gz, boss.x, 1.4f, boss.z, walls)
+        ) {
+            val bDmg = 105f + wave * 8f
+            boss.hp -= bDmg
+            boss.hitFlash = 1f
+            spawnFloatingDamage(boss.x, boss.type.height * 0.72f, boss.z, bDmg.toInt(), isCrit = true, isSupport = true, label = "EMP")
+            if (boss.hp <= 0f) {
+                handleBossDefeated(boss)
+                if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
+            }
+        }
+        // Trigger nearby cryo-plasma barrels with unobstructed line of sight for chain reactions
+        val barrelsInBlast = map.barrels.filter {
+            !it.detonated && dist2(it.x, it.z, gx, gz) <= radius &&
+                CollisionSystem.hasLineOfSight(gx, 0.6f, gz, it.x, 0.9f, it.z, walls)
+        }
+        for (b in barrelsInBlast) {
+            if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
+            detonateBarrel(b)
         }
     }
 
@@ -1861,7 +2371,7 @@ class SimulationEngine(
                     if (dist2(px, pz, h.x, h.z) < h.radius) {
                         toxicExposed = true
                         if (h.tickCooldown <= 0f) {
-                            applyDamageToPlayer(8f, h.x, h.z)
+                            applyDamageToPlayer(8f * settings.difficulty.dmgMult, h.x, h.z)
                             h.tickCooldown = 0.7f
                         }
                     }
@@ -1937,9 +2447,13 @@ class SimulationEngine(
         spawnSparks(barrel.x, 0.9f, barrel.z, 0.25f, 0.96f, 1.0f, 18)
         spawnSparks(barrel.x, 1.1f, barrel.z, 0.90f, 0.98f, 1.0f, 10)
 
-        // AoE damage + cryo-freeze stun to regular enemies
+        val walls = map.activeSolidObstacles(includeBarricades = false)
+        // AoE damage + cryo-freeze stun to regular enemies with clear line of sight
         val blastDmg = 145f + wave * 12f
-        val hitList = enemies.filter { dist2(it.x, it.z, barrel.x, barrel.z) <= radius }
+        val hitList = enemies.filter {
+            dist2(it.x, it.z, barrel.x, barrel.z) <= radius &&
+                CollisionSystem.hasLineOfSight(barrel.x, 0.9f, barrel.z, it.x, 1.0f, it.z, walls)
+        }
         for (e in hitList) {
             e.hp -= blastDmg
             e.stunTimer = maxOf(e.stunTimer, 1.8f)
@@ -1956,9 +2470,11 @@ class SimulationEngine(
             }
         }
 
-        // Boss takes heavy plasma blast damage
+        // Boss takes heavy plasma blast damage when unshielded by solid walls
         val boss = activeBoss
-        if (boss != null && dist2(boss.x, boss.z, barrel.x, barrel.z) <= radius + boss.type.radius) {
+        if (boss != null && dist2(boss.x, boss.z, barrel.x, barrel.z) <= radius + boss.type.radius &&
+            CollisionSystem.hasLineOfSight(barrel.x, 0.9f, barrel.z, boss.x, 1.4f, boss.z, walls)
+        ) {
             val bossDmg = 120f + wave * 8f
             boss.hp -= bossDmg
             boss.hitFlash = 1f
@@ -1975,8 +2491,11 @@ class SimulationEngine(
             }
         }
 
-        // Chain-detonate nearby cryo-plasma barrels
-        val chainTargets = map.barrels.filter { !it.detonated && dist2(it.x, it.z, barrel.x, barrel.z) <= 5.2f }
+        // Chain-detonate nearby cryo-plasma barrels with clear line of sight
+        val chainTargets = map.barrels.filter {
+            !it.detonated && dist2(it.x, it.z, barrel.x, barrel.z) <= 5.2f &&
+                CollisionSystem.hasLineOfSight(barrel.x, 0.9f, barrel.z, it.x, 0.9f, it.z, walls)
+        }
         for (other in chainTargets) {
             if (!hasActiveRun || screen != AppScreen.GAMEPLAY) return
             detonateBarrel(other)
@@ -1985,8 +2504,12 @@ class SimulationEngine(
 
     private fun triggerExtractionAmbush() {
         isExtractionAmbush = true
+        intermissionTimer = 0f
         enemies.clear()
         enemiesToSpawn = 0
+        totalWaveEnemies = 1
+        bossDefeatBanner = null
+        bossDefeatTimer = 0f
         isHordeEvent = false
         hordeTimeRemaining = 0f
         map.respawnBarrels()
@@ -1994,10 +2517,11 @@ class SimulationEngine(
         val hpScale = (1f + (wave / 5) * 0.25f) * settings.difficulty.hpMult
         val labOpen = map.doors.firstOrNull { it.id == "door_lab" }?.isOpen == true
         val spawnZ = if (labOpen) -13.5f else -5.0f
+        val (rx, rz) = CollisionSystem.resolveCircleXZ(0f, spawnZ, bossType.radius, map.activeSolidObstacles(includeBarricades = false))
         activeBoss = BossEntity(
             type = bossType,
-            x = 0f,
-            z = spawnZ,
+            x = rx,
+            z = rz,
             yaw = 0f,
             hp = bossType.baseHp * hpScale,
             maxHp = bossType.baseHp * hpScale
@@ -2039,10 +2563,12 @@ class SimulationEngine(
 
         // Non-graphic containment dissolve cubes!
         spawnSparks(e.x, 1.0f, e.z, if (method == "PLASMA") 0.3f else 0.6f, 0.92f, if (method == "PLASMA") 1.0f else 0.65f, 8)
-        if (Random.nextFloat() < 0.24f) {
+        if (Random.nextFloat() < 0.26f) {
+            val roll = Random.nextFloat()
             val kind = when {
-                Random.nextFloat() < 0.55f -> 0 // credits
-                Random.nextFloat() < 0.85f -> 1 // ammo
+                (e.type == EnemyType.BRUTE || e.type == EnemyType.MUTANT || comboCount >= 6) && roll < 0.14f -> 3 // Overcharge!
+                roll < 0.55f -> 0 // credits
+                roll < 0.85f -> 1 // ammo
                 else -> 2 // medkit
             }
             lootDrops.add(LootDrop(e.x, e.z, kind))
@@ -2052,6 +2578,7 @@ class SimulationEngine(
     private fun handleBossDefeated(boss: BossEntity) {
         activeBoss = null
         bossesDefeated++
+        grenadeCount++
         val bounty = (boss.type.bounty * settings.difficulty.creditMult).toInt()
         credits += bounty
         totalCreditsEarned += bounty
@@ -2075,13 +2602,14 @@ class SimulationEngine(
         bossDefeatBanner = BossDefeatBanner(
             bossName = boss.type.displayName,
             bountyCredits = bounty,
-            unlockNote = "ARMORY ACCESS EXPANDED // WAVE PROGRESSION RESTORED"
+            unlockNote = "ARMORY ACCESS EXPANDED // +1 CRYO-EMP CHARGE"
         )
         bossDefeatTimer = 4.5f
         showAlert("${boss.type.displayName} NEUTRALIZED // +$bounty CR")
     }
 
     private fun updateLoot(dt: Float) {
+        val walls = map.activeSolidObstacles(includeBarricades = false)
         val iter = lootDrops.iterator()
         while (iter.hasNext()) {
             val l = iter.next()
@@ -2091,7 +2619,18 @@ class SimulationEngine(
                 iter.remove()
                 continue
             }
-            if (dist2(px, pz, l.x, l.z) < 1.8f) {
+            val d = dist2(px, pz, l.x, l.z)
+            if (d > 3.6f) continue
+            if (!CollisionSystem.hasLineOfSight(l.x, 0.4f, l.z, px, 0.8f, pz, walls)) continue
+            // Magnetic vacuum drift when player moves nearby with clear line of sight
+            if (d in 0.4f..3.6f) {
+                val pull = ((3.6f - d) / 3.6f) * 6.5f * dt
+                val dx = (px - l.x) / d
+                val dz = (pz - l.z) / d
+                l.x += dx * pull
+                l.z += dz * pull
+            }
+            if (d < 1.75f) {
                 when (l.kind) {
                     0 -> {
                         val cr = 120
@@ -2099,21 +2638,52 @@ class SimulationEngine(
                         totalCreditsEarned += cr
                         waveCreditsEarned += cr
                         showToast("+$cr CR SALVAGED")
+                        audio?.playPickup()
                     }
                     1 -> {
-                        val ws = activeWeaponState()
-                        if (ws != null) {
-                            val def = GameCatalog.getWeapon(ws.defId)
-                            setActiveWeaponState(ws.copy(reserveAmmo = (ws.reserveAmmo + def.magSize).coerceAtMost(def.maxReserve)))
-                            showToast("+${def.magSize} AMMO (${def.name})")
+                        val activeWs = activeWeaponState()
+                        val otherSlot = if (activeSlotIndex == 0) 1 else 0
+                        val otherWs = if (otherSlot == 0) primaryWeapon else secondaryWeapon
+                        val activeDef = activeWs?.let { GameCatalog.getWeapon(it.defId) }
+                        val otherDef = otherWs?.let { GameCatalog.getWeapon(it.defId) }
+                        when {
+                            activeWs != null && activeDef != null && activeWs.reserveAmmo < activeDef.maxReserve -> {
+                                setActiveWeaponState(activeWs.copy(reserveAmmo = (activeWs.reserveAmmo + activeDef.magSize).coerceAtMost(activeDef.maxReserve)))
+                                showToast("+${activeDef.magSize} AMMO (${activeDef.name})")
+                            }
+                            otherWs != null && otherDef != null && otherWs.reserveAmmo < otherDef.maxReserve -> {
+                                val updated = otherWs.copy(reserveAmmo = (otherWs.reserveAmmo + otherDef.magSize).coerceAtMost(otherDef.maxReserve))
+                                if (otherSlot == 0) primaryWeapon = updated else secondaryWeapon = updated
+                                val idx = ownedWeapons.indexOfFirst { it.defId == updated.defId }
+                                if (idx >= 0) ownedWeapons[idx] = updated
+                                showToast("+${otherDef.magSize} AMMO (${otherDef.name})")
+                            }
+                            activeDef != null -> showToast("RESERVE FULL (${activeDef.name})")
                         }
+                        audio?.playPickup()
                     }
                     2 -> {
                         medkitCount++
                         showToast("+1 FIELD MEDKIT")
+                        audio?.playPickup()
+                    }
+                    3 -> {
+                        overchargeTimer = 10f
+                        isReloading = false
+                        reloadTimer = 0f
+                        activeReloadAttempted = false
+                        val ws = activeWeaponState()
+                        if (ws != null) {
+                            val def = GameCatalog.getWeapon(ws.defId)
+                            if (ws.ammoInMag < def.magSize) {
+                                setActiveWeaponState(ws.copy(ammoInMag = def.magSize))
+                            }
+                        }
+                        screenShake = maxOf(screenShake, 0.22f)
+                        showAlert("OVERCHARGE ACTIVE // 10s INFINITE MAG & SPEED")
+                        audio?.playOverchargePickup()
                     }
                 }
-                audio?.playPickup()
                 iter.remove()
             }
         }
@@ -2199,8 +2769,9 @@ class SimulationEngine(
             waveCreditsEarned += 2500
             refillAmmoAll()
             medkitCount++
+            grenadeCount++
             isHordeEvent = false
-            bonusNote = "HORDE SURVIVED: +2,500 CR, FULL AMMO & MEDKIT"
+            bonusNote = "HORDE SURVIVED: +2,500 CR, FULL AMMO, MEDKIT & +1 EMP"
         }
 
         val acc = if (shotsFiredWave > 0) (shotsHitWave * 100f / shotsFiredWave).coerceIn(0f, 100f) else 100f
@@ -2236,6 +2807,17 @@ class SimulationEngine(
         firingInput = false
         moveX = 0f
         moveZ = 0f
+        isReloading = false
+        reloadTimer = 0f
+        activeReloadAttempted = false
+        swapAnimTimer = 0f
+        dashTimer = 0f
+        sprintInput = false
+        isSprintingActive = false
+        adsInput = false
+        adsBlend = 0f
+        recoilPitchOffset = 0f
+        recoilKick = 0f
         audio?.isPaused = true
         audio?.musicState = 0
         audio?.playPickup()
@@ -2244,7 +2826,7 @@ class SimulationEngine(
     }
 
     private fun applyDamageToPlayer(amount: Float, srcX: Float? = null, srcZ: Float? = null) {
-        if (amount <= 0f) return
+        if (amount <= 0f || invulnTimer > 0f) return
         lastDamageTime = simTime
         var rem = amount
         if (shield > 0f) {
@@ -2320,31 +2902,54 @@ class SimulationEngine(
         survivalTimeSec = 0f
         px = 0f
         pz = 2.5f
+        velX = 0f
+        velZ = 0f
         yaw = 0f
         pitch = 0f
+        recoilPitchOffset = 0f
         hp = 100f
         maxHp = 100f
         shield = 0f
         stamina = 1f
+        isSprintingActive = false
+        dashTimer = 0f
+        dashCooldown = 0f
+        invulnTimer = 0f
+        meleeCooldown = 0f
+        meleeSwingTimer = 0f
         regenTier = 0
         credits = initialCredits
         totalCreditsEarned = initialCredits
         wave = startWave
+        waveKills = 0
+        waveCreditsEarned = 0
+        shotsFiredWave = 0
+        shotsHitWave = 0
         totalKills = 0
         bossesDefeated = 0
         damageUpgradeLevel = 1
         reloadUpgradeLevel = 1
         medkitCount = 2
         trapCount = 1
+        grenadeCount = 2
         isReloading = false
         reloadTimer = 0f
+        reloadTotalSec = 1.5f
+        activeReloadAttempted = false
+        isMagOverclocked = false
+        swapAnimTimer = 0f
+        overchargeTimer = 0f
         activeSlotIndex = 0
         toxicExposed = false
+        interactionPrompt = null
         medicalPurchases.clear()
         ownedWeapons.clear()
-        val p226 = WeaponState("p226", 1, 15, 120)
-        val mk18 = WeaponState("mk18", 1, 30, 150)
-        val m870 = WeaponState("m870", 1, 8, 32)
+        val p226Def = GameCatalog.getWeapon("p226")
+        val mk18Def = GameCatalog.getWeapon("mk18")
+        val m870Def = GameCatalog.getWeapon("m870")
+        val p226 = WeaponState(p226Def.id, 1, p226Def.magSize, p226Def.maxReserve)
+        val mk18 = WeaponState(mk18Def.id, 1, mk18Def.magSize, mk18Def.maxReserve)
+        val m870 = WeaponState(m870Def.id, 1, m870Def.magSize, m870Def.maxReserve)
         ownedWeapons.addAll(listOf(p226, mk18, m870))
         primaryWeapon = mk18
         secondaryWeapon = m870
@@ -2352,6 +2957,7 @@ class SimulationEngine(
         activeBoss = null
         hazards.clear()
         defenses.clear()
+        grenades.clear()
         tracers.clear()
         particles.clear()
         lootDrops.clear()
@@ -2375,10 +2981,25 @@ class SimulationEngine(
         headshotsRun = 0
         barrelKillsRun = 0
         isExtractionAmbush = false
+        isHordeEvent = false
+        hordeTimeRemaining = 0f
+        intermissionTimer = 0f
+        enemiesToSpawn = 0
+        totalWaveEnemies = 0
+        fireCooldown = 0f
+        recoilKick = 0f
+        muzzleFlash = 0f
+        hitMarkerAlpha = 0f
+        damageFlashAlpha = 0f
+        lastDamageTime = -10f
+        walkPhase = 0f
+        snapshotTimer = 0f
         heartbeatTimer = 0.8f
         lowHpPulse = 0f
         lootToast = null
+        lootToastTimer = 0f
         alertBanner = null
+        alertBannerTimer = 0f
     }
 
     private fun bossIntroBannerReset() {
@@ -2386,12 +3007,28 @@ class SimulationEngine(
         bossIntroType = null
     }
 
+    private fun needsAmmoRefill(): Boolean {
+        val pd = GameCatalog.getWeapon(primaryWeapon.defId)
+        val priNeeds = primaryWeapon.ammoInMag < pd.magSize || primaryWeapon.reserveAmmo < pd.maxReserve
+        val secNeeds = secondaryWeapon?.let {
+            val sd = GameCatalog.getWeapon(it.defId)
+            it.ammoInMag < sd.magSize || it.reserveAmmo < sd.maxReserve
+        } ?: false
+        return priNeeds || secNeeds
+    }
+
     private fun refillAmmoAll() {
         val pd = GameCatalog.getWeapon(primaryWeapon.defId)
-        primaryWeapon = primaryWeapon.copy(reserveAmmo = pd.maxReserve, ammoInMag = pd.magSize)
+        val pFull = primaryWeapon.copy(reserveAmmo = pd.maxReserve, ammoInMag = pd.magSize)
+        primaryWeapon = pFull
+        val pIdx = ownedWeapons.indexOfFirst { it.defId == pFull.defId }
+        if (pIdx >= 0) ownedWeapons[pIdx] = pFull
         secondaryWeapon?.let {
             val sd = GameCatalog.getWeapon(it.defId)
-            secondaryWeapon = it.copy(reserveAmmo = sd.maxReserve, ammoInMag = sd.magSize)
+            val sFull = it.copy(reserveAmmo = sd.maxReserve, ammoInMag = sd.magSize)
+            secondaryWeapon = sFull
+            val sIdx = ownedWeapons.indexOfFirst { w -> w.defId == sFull.defId }
+            if (sIdx >= 0) ownedWeapons[sIdx] = sFull
         }
     }
 
@@ -2460,6 +3097,18 @@ class SimulationEngine(
                 )
             )
         }
+        if (grenadeCount > 0) {
+            list.add(
+                BackpackEntry(
+                    id = "def_cryo_emp",
+                    title = "CRYO-EMP CHARGE",
+                    kind = "ORDNANCE // TACTICAL",
+                    quantityLabel = "x$grenadeCount",
+                    description = "Throwable bouncing arc charge that stuns swarms via [G].",
+                    defenseType = DefenseItemType.CRYO_EMP_CHARGE
+                )
+            )
+        }
         list.add(
             BackpackEntry(
                 id = "ammo_reserve",
@@ -2476,9 +3125,10 @@ class SimulationEngine(
         val activeObj = map.objectives.firstOrNull { !it.completed }?.label ?: "ALL OBJECTIVES SECURED"
         val objDone = map.objectives.count { it.completed }
         val activeWeap = activeWeaponState() ?: primaryWeapon
-        val activeDef = GameCatalog.getWeapon(activeWeap.defId)
-        val totalReload = GameCatalog.effectiveReloadSec(activeDef, reloadUpgradeLevel)
+        val totalReload = reloadTotalSec.coerceAtLeast(0.1f)
         val reloadProg = if (isReloading) (1f - (reloadTimer / totalReload)).coerceIn(0f, 1f) else 0f
+        val turrets = defenses.filter { it.kind == 0 }
+        val turretAmmoText = if (turrets.isNotEmpty()) turrets.joinToString("/") { "${it.ammo}" } else null
 
         val bossUi = activeBoss?.let {
             ActiveBossUi(
@@ -2517,10 +3167,19 @@ class SimulationEngine(
             survivalTimeSec = survivalTimeSec.toInt(),
             medkitCount = medkitCount,
             trapCount = trapCount,
-            activeTurrets = defenses.count { it.kind == 0 },
+            grenadeCount = grenadeCount,
+            dashReady = dashCooldown <= 0f && stamina >= 0.30f,
+            dashCooldownFraction = (1f - dashCooldown / dashCooldownMax).coerceIn(0f, 1f),
+            isDashing = dashTimer > 0f,
+            meleeReady = meleeCooldown <= 0f,
+            meleeCooldownFraction = (1f - meleeCooldown / meleeCooldownMax).coerceIn(0f, 1f),
+            overchargeTimeRemaining = overchargeTimer,
+            activeTurrets = turrets.size,
             maxTurrets = 2,
+            turretAmmoSummary = turretAmmoText,
             droneActive = defenses.any { it.kind == 1 },
             barricadeCount = map.barricades.count { it.isActive },
+            allBarricadesFull = map.barricades.all { it.hp >= it.maxHp },
             ammoStationCount = defenses.count { it.kind == 2 },
             activeSlotIndex = activeSlotIndex,
             primaryWeapon = primaryWeapon,
@@ -2532,6 +3191,9 @@ class SimulationEngine(
             reloadUpgradeLevel = reloadUpgradeLevel,
             isReloading = isReloading,
             reloadProgress = reloadProg,
+            activeReloadAttempted = activeReloadAttempted,
+            isMagOverclocked = isMagOverclocked,
+            isSprinting = isSprintingActive,
             isAds = adsInput,
             adsBlend = adsBlend,
             hitMarkerAlpha = hitMarkerAlpha,
@@ -2603,7 +3265,9 @@ class SimulationEngine(
             minimapObjectives = map.objectives.map { MinimapObjective(it.x, it.z, it.completed) },
             minimapResupply = map.resupplyStations.map { Triple(it.x, it.z, it.usesLeft > 0) },
             minimapHazards = hazards.filter { it.kind == 0 }.map { Triple(it.x, it.z, it.radius) },
-            minimapBarrels = map.barrels.filter { !it.detonated }.map { it.x to it.z }
+            minimapBarrels = map.barrels.filter { !it.detonated }.map { it.x to it.z },
+            minimapTurrets = turrets.map { Triple(it.x, it.z, it.ammo > 0) },
+            viewportAspect = viewportAspect
         )
     }
 
@@ -2614,15 +3278,18 @@ class SimulationEngine(
         val wR = ((cHex shr 16) and 0xFF) / 255f
         val wG = ((cHex shr 8) and 0xFF) / 255f
         val wB = (cHex and 0xFF) / 255f
-        val totalRel = GameCatalog.effectiveReloadSec(def, reloadUpgradeLevel)
+        val totalRel = reloadTotalSec.coerceAtLeast(0.1f)
         val reloadDip = if (isReloading) sin((1f - reloadTimer / totalRel) * PI).toFloat() else 0f
+        val swapDip = if (swapAnimTimer > 0f) sin((swapAnimTimer / 0.24f) * PI).toFloat() else 0f
+        val meleeSwing = if (meleeSwingTimer > 0f) sin((meleeSwingTimer / 0.28f) * PI).toFloat() else 0f
 
         val adsZoomMult = when (activeWeap.defId) {
             "ax50" -> 0.44f
             "mk18", "xr9" -> 0.68f
             else -> 0.78f
         }
-        val effectiveFov = settings.fovDeg * (1f - adsBlend * (1f - adsZoomMult))
+        val fovKick = (if (isSprintingActive) 5.5f else 0f) + (if (dashTimer > 0f) 10f else 0f) + recoilKick * 1.1f
+        val effectiveFov = (settings.fovDeg * (1f - adsBlend * (1f - adsZoomMult)) + fovKick * (1f - adsBlend)).coerceIn(28f, 108f)
         val shakeX = sin(simTime * 57f) * screenShake * 0.06f
         val shakeY = cos(simTime * 63f) * screenShake * 0.045f
 
@@ -2631,7 +3298,7 @@ class SimulationEngine(
             camY = 1.62f + sin(walkPhase) * (0.045f * (1f - adsBlend * 0.7f)) + shakeY,
             camZ = pz,
             yaw = yaw + sin(simTime * 49f) * screenShake * 0.012f,
-            pitch = pitch + cos(simTime * 43f) * screenShake * 0.010f,
+            pitch = (pitch + recoilPitchOffset + cos(simTime * 43f) * screenShake * 0.010f).coerceIn(-0.68f, 0.64f),
             fovDeg = effectiveFov,
             fogEnd = settings.graphicsQuality.fogEnd,
             simTime = simTime,
@@ -2640,9 +3307,13 @@ class SimulationEngine(
             isPaused = isPaused,
             recoilKick = recoilKick,
             reloadDip = reloadDip,
+            swapDip = swapDip,
+            meleeSwing = meleeSwing,
             muzzleFlash = muzzleFlash,
             adsBlend = adsBlend,
             screenShake = screenShake,
+            isOvercharged = overchargeTimer > 0f,
+            isMagOverclocked = isMagOverclocked,
             activeWeaponId = activeWeap.defId,
             weaponColorR = wR,
             weaponColorG = wG,
@@ -2673,6 +3344,8 @@ class SimulationEngine(
                         (1f - it.telegraphTimer / it.telegraphMax).coerceIn(0f, 1f)
                     } else 0f,
                     pendingAbility = it.pendingAbility,
+                    telegraphTargetX = it.telegraphTargetX,
+                    telegraphTargetZ = it.telegraphTargetZ,
                     charging = it.chargeTimer > 0f,
                     chargeDirX = it.chargeDirX,
                     chargeDirZ = it.chargeDirZ,
@@ -2682,7 +3355,12 @@ class SimulationEngine(
             hazards = hazards.map {
                 RenderHazard(it.x, it.z, it.radius, it.kind, (it.timer / it.maxTimer).coerceIn(0f, 1f))
             },
-            defenses = defenses.map { RenderDefense(it.x, it.z, it.yaw, it.kind, it.animPhase) },
+            defenses = defenses.map {
+                RenderDefense(it.x, it.z, it.yaw, it.kind, it.animPhase, if (it.kind == 0) (it.ammo / 240f).coerceIn(0f, 1f) else 1f)
+            },
+            grenades = grenades.map {
+                RenderGrenade(it.x, it.y, it.z, it.spin, (it.timer / it.maxTimer).coerceIn(0f, 1f))
+            },
             tracers = tracers.map {
                 RenderTracer(it.x1, it.y1, it.z1, it.x2, it.y2, it.z2, it.r, it.g, it.b, (it.life / it.maxLife).coerceIn(0f, 1f), it.width)
             },
@@ -2704,11 +3382,13 @@ class SimulationEngine(
             "mk18", "xr9" -> 0.68f
             else -> 0.78f
         }
-        val effectiveFov = (settings.fovDeg * (1f - adsBlend * (1f - adsZoomMult))).coerceIn(28f, 100f)
+        val fovKick = (if (isSprintingActive) 5.5f else 0f) + (if (dashTimer > 0f) 10f else 0f) + recoilKick * 1.1f
+        val effectiveFov = (settings.fovDeg * (1f - adsBlend * (1f - adsZoomMult)) + fovKick * (1f - adsBlend)).coerceIn(28f, 108f)
         val camY = 1.62f + sin(walkPhase) * (0.045f * (1f - adsBlend * 0.7f))
-        val cosP = cos(pitch)
+        val aimPitch = (pitch + recoilPitchOffset).coerceIn(-0.68f, 0.64f)
+        val cosP = cos(aimPitch)
         val lookX = px + sin(yaw) * cosP
-        val lookY = camY + sin(pitch)
+        val lookY = camY + sin(aimPitch)
         val lookZ = pz - cos(yaw) * cosP
 
         Matrix.perspectiveM(projM, 0, effectiveFov, viewportAspect, 0.1f, 80f)

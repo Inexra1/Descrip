@@ -42,8 +42,11 @@ object WeaponViewmodels {
             "xr9" -> 8.5f
             else -> 6.5f
         }
-        val dropY = f.reloadDip * 0.28f
-        val rollZ = f.reloadDip * -16f
+        val dropY = f.reloadDip * 0.28f + f.swapDip * 0.34f
+        val rollZ = f.reloadDip * -16f + f.swapDip * -24f - f.meleeSwing * 28f
+        val shoveX = -f.meleeSwing * 0.22f
+        val shoveY = f.meleeSwing * 0.05f
+        val shoveZ = -f.meleeSwing * 0.24f
         val swayScale = 1f - ads * 0.80f
         val swayX = f.walkBob * 0.65f * swayScale
         val swayY = kotlin.math.abs(f.walkBob) * 0.45f * swayScale
@@ -55,14 +58,15 @@ object WeaponViewmodels {
             "xr9" -> -0.085f
             else -> -0.105f
         }
-        val baseX = 0.34f * (1f - ads) + swayX
-        val baseY = -0.27f + (adsY - (-0.27f)) * ads - dropY - swayY
-        val baseZ = -0.58f + ads * 0.11f + kickZ
-        val yawTilt = -4f * (1f - ads)
+        val baseX = 0.34f * (1f - ads) + swayX + shoveX
+        val baseY = -0.27f + (adsY - (-0.27f)) * ads - dropY - swayY + shoveY
+        val baseZ = -0.58f + ads * 0.11f + kickZ + shoveZ
+        val yawTilt = -4f * (1f - ads) + f.meleeSwing * 32f
 
-        val metalR = f.weaponColorR
-        val metalG = f.weaponColorG
-        val metalB = f.weaponColorB
+        val ocBoost = if (f.isOvercharged) 0.22f else if (f.isMagOverclocked) 0.11f else 0f
+        val metalR = (f.weaponColorR + ocBoost * 0.85f).coerceAtMost(1f)
+        val metalG = (f.weaponColorG + ocBoost * 0.92f).coerceAtMost(1f)
+        val metalB = (f.weaponColorB + ocBoost * 0.45f).coerceAtMost(1f)
 
         fun part(
             ox: Float, oy: Float, oz: Float,
@@ -79,7 +83,8 @@ object WeaponViewmodels {
             Matrix.translateM(modelMatrix, 0, ox, oy, oz)
             Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
             Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-            drawCube(0, r, g, b, alpha, emissive)
+            val finalEm = (emissive + if (f.isOvercharged) 0.18f else if (f.isMagOverclocked) 0.08f else 0f).coerceAtMost(1f)
+            drawCube(0, r, g, b, alpha, finalEm)
         }
 
         val muzzleZ: Float

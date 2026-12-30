@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,9 +30,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
@@ -43,7 +47,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,10 +60,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -107,6 +112,10 @@ fun GameplayHudScreen(
     onSprintChanged: (Boolean) -> Unit,
     onReload: () -> Unit,
     onSwap: () -> Unit,
+    onSelectSlot: (Int) -> Unit,
+    onDash: () -> Unit,
+    onMelee: () -> Unit,
+    onThrowGrenade: () -> Unit,
     onUseMedkit: () -> Unit,
     onDeployTrap: () -> Unit,
     onInteract: () -> Unit,
@@ -157,6 +166,14 @@ fun GameplayHudScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .border(10.dp, BioColor.copy(alpha = 0.45f))
+            )
+        }
+        // Overcharge active golden-cyan rim glow
+        if (state.overchargeTimeRemaining > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .border(6.dp, Color(0xFFFFD54F).copy(alpha = 0.55f))
             )
         }
 
@@ -357,6 +374,21 @@ fun GameplayHudScreen(
                         drawLine(hmCol, Offset(c.x + hmOuter, c.y + hmOuter), Offset(c.x + hmInner, c.y + hmInner), hmStroke)
                     }
                 }
+                if (activeWeapon.ammoInMag == 0 && !state.isReloading && activeWeapon.reserveAmmo > 0) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "[R] RELOAD",
+                        style = MonoSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp),
+                        color = Primary
+                    )
+                } else if (state.isReloading && !state.activeReloadAttempted) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "ACTIVE RELOAD [R]",
+                        style = MonoSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp),
+                        color = Color(0xFF42E6FF)
+                    )
+                }
             }
         }
 
@@ -444,6 +476,14 @@ fun GameplayHudScreen(
                             text = toast,
                             accentColor = Secondary,
                             containerColor = SurfaceLowest.copy(alpha = 0.9f)
+                        )
+                    }
+                    if (state.overchargeTimeRemaining > 0f) {
+                        StatusBadge(
+                            text = "OVERCHARGE %.1fs // +35% ROF".format(state.overchargeTimeRemaining),
+                            accentColor = Color(0xFFFFD54F),
+                            containerColor = SurfaceLowest.copy(alpha = 0.92f),
+                            icon = Icons.Filled.FlashOn
                         )
                     }
                     // Rolling kill combo & headshot streak pill
@@ -563,12 +603,16 @@ fun GameplayHudScreen(
                                         fontFamily = ArchivoFamily,
                                         fontWeight = FontWeight.ExtraBold,
                                         fontSize = 13.sp,
-                                        color = Color(activeBoss.type.accentHex)
+                                        color = Color(activeBoss.type.accentHex),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
                                     )
                                     Text(
                                         text = "%,.0f / %,.0f HP".format(activeBoss.hp, activeBoss.maxHp),
                                         style = MonoSmall,
-                                        color = OnBgDark
+                                        color = OnBgDark,
+                                        maxLines = 1
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -585,12 +629,16 @@ fun GameplayHudScreen(
                                     Text(
                                         text = (if (activeBoss.isTelegraphing) "WARNING: " else "ABILITY: ") + activeBoss.activeAbilityLabel,
                                         style = MonoSmall.copy(fontSize = 10.sp),
-                                        color = if (activeBoss.isTelegraphing) Primary else Secondary
+                                        color = if (activeBoss.isTelegraphing) Primary else Secondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
                                     )
                                     Text(
                                         text = "WEAKPOINT: ${activeBoss.type.weakpoint}",
                                         style = MonoSmall.copy(fontSize = 10.sp),
-                                        color = MutedSteel
+                                        color = MutedSteel,
+                                        maxLines = 1
                                     )
                                 }
                             }
@@ -710,8 +758,9 @@ fun GameplayHudScreen(
                         }
                     }
                     if (state.activeTurrets > 0 || state.droneActive) {
+                        val turretInfo = state.turretAmmoSummary?.let { " ($it)" } ?: ""
                         StatusBadge(
-                            text = "TURRET ${state.activeTurrets}/${state.maxTurrets}" + if (state.droneActive) " • DRONE" else "",
+                            text = "TURRET ${state.activeTurrets}/${state.maxTurrets}$turretInfo" + if (state.droneActive) " • DRONE" else "",
                             accentColor = Tertiary,
                             containerColor = SurfaceLowest.copy(alpha = 0.85f),
                             icon = Icons.Filled.CheckCircle
@@ -744,6 +793,7 @@ fun GameplayHudScreen(
             ) {
                 // Bottom-left: Joystick + Vitals & Quick Slots
                 Row(
+                    modifier = Modifier.weight(1f, fill = false),
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -756,7 +806,7 @@ fun GameplayHudScreen(
                     TacticalPanel(
                         containerColor = SurfaceLowest.copy(alpha = 0.86f),
                         padding = PaddingValues(10.dp),
-                        modifier = Modifier.width(208.dp)
+                        modifier = Modifier.weight(1f, fill = false).widthIn(max = 248.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -779,6 +829,13 @@ fun GameplayHudScreen(
                             color = if (state.hp < 35) PrimaryContainer else Tertiary,
                             height = 7.dp
                         )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        // Stamina bar
+                        SegmentedBar(
+                            fraction = state.stamina.coerceIn(0f, 1f),
+                            color = if (state.isDashing) Color(0xFF42E6FF) else Secondary.copy(alpha = 0.8f),
+                            height = 3.dp
+                        )
                         if (state.shield > 0) {
                             Spacer(modifier = Modifier.height(3.dp))
                             Row(
@@ -793,36 +850,56 @@ fun GameplayHudScreen(
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            QuickSlotButton("[4] MED", "x${state.medkitCount}", Icons.Filled.MedicalServices, state.medkitCount > 0, onUseMedkit, Modifier.weight(1f), "hud_medkit_button")
-                            QuickSlotButton("[5] TRAP", "x${state.trapCount}", Icons.Filled.Bolt, state.trapCount > 0, onDeployTrap, Modifier.weight(1f), "hud_trap_button")
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            val canUseMedkit = state.medkitCount > 0 && (state.hp < state.maxHp || state.toxicExposure)
+                            QuickSlotButton("[4] MED", "x${state.medkitCount}", Icons.Filled.MedicalServices, canUseMedkit, onUseMedkit, Modifier.weight(1f), "hud_medkit_button")
+                            QuickSlotButton("[5] TRP", "x${state.trapCount}", Icons.Filled.Bolt, state.trapCount > 0, onDeployTrap, Modifier.weight(1f), "hud_trap_button")
+                            QuickSlotButton("[G] EMP", "x${state.grenadeCount}", Icons.Filled.FlashOn, state.grenadeCount > 0, onThrowGrenade, Modifier.weight(1f), "hud_grenade_button")
                         }
                     }
                 }
 
-                // Bottom-right: Weapon readout + Action buttons (Reload, Swap, Sprint, Fire)
+                // Bottom-right: Weapon readout + Action buttons (Reload, Swap, Sprint, Dash, Shove, Fire)
                 Row(
+                    modifier = Modifier.weight(1f, fill = false).padding(start = 8.dp),
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     TacticalPanel(
                         containerColor = SurfaceLowest.copy(alpha = 0.88f),
+                        borderColor = when {
+                            state.overchargeTimeRemaining > 0f -> Color(0xFFFFD54F)
+                            state.isMagOverclocked -> Color(0xFF42E6FF)
+                            else -> OutlineVariant
+                        },
                         padding = PaddingValues(10.dp),
-                        modifier = Modifier.width(205.dp)
+                        modifier = Modifier.weight(1f, fill = false).widthIn(max = 214.dp)
                     ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
                                 text = weaponDef.name,
                                 fontFamily = ArchivoFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
-                                color = OnBgDark
+                                color = OnBgDark,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 6.dp)
                             )
-                            Text(
-                                text = "S${state.activeSlotIndex + 1}",
-                                style = MonoSmall,
-                                color = Secondary
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (state.isMagOverclocked) {
+                                    Text("OC", style = MonoSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.ExtraBold), color = Color(0xFF42E6FF))
+                                }
+                                Text(
+                                    text = "S${state.activeSlotIndex + 1}",
+                                    style = MonoSmall,
+                                    color = Secondary
+                                )
+                            }
                         }
                         Row(
                             verticalAlignment = Alignment.Bottom,
@@ -831,54 +908,150 @@ fun GameplayHudScreen(
                             Text(
                                 text = if (state.isReloading) "RLD" else "%02d".format(activeWeapon.ammoInMag),
                                 style = MonoLarge.copy(fontSize = 26.sp),
-                                color = if (activeWeapon.ammoInMag <= 4) Primary else OnBgDark
+                                color = when {
+                                    state.overchargeTimeRemaining > 0f -> Color(0xFFFFD54F)
+                                    state.isMagOverclocked -> Color(0xFF42E6FF)
+                                    activeWeapon.ammoInMag <= 4 -> Primary
+                                    else -> OnBgDark
+                                }
                             )
                             Text(
-                                text = "/ ${activeWeapon.reserveAmmo}",
+                                text = if (state.overchargeTimeRemaining > 0f) "/ INF" else "/ ${activeWeapon.reserveAmmo}",
                                 style = MonoMedium,
-                                color = MutedSteel,
+                                color = if (state.overchargeTimeRemaining > 0f) Color(0xFFFFD54F) else MutedSteel,
                                 modifier = Modifier.padding(bottom = 3.dp)
                             )
                         }
                         if (state.isReloading) {
-                            SegmentedBar(state.reloadProgress, Secondary, height = 4.dp)
+                            // Active Reload bar with sweet-spot marker (42%..72%)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(OutlineVariant.copy(alpha = 0.45f))
+                            ) {
+                                // Sweet-spot zone indicator (42%..72%)
+                                if (!state.activeReloadAttempted) {
+                                    Row(modifier = Modifier.fillMaxSize()) {
+                                        Spacer(modifier = Modifier.weight(0.42f))
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(0.30f)
+                                                .height(7.dp)
+                                                .background(Color(0xFF42E6FF).copy(alpha = 0.55f))
+                                        )
+                                        Spacer(modifier = Modifier.weight(0.28f))
+                                    }
+                                }
+                                // Current progress fill
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(state.reloadProgress.coerceIn(0f, 1f))
+                                        .height(7.dp)
+                                        .background(if (state.reloadProgress in 0.42f..0.72f && !state.activeReloadAttempted) Color(0xFFFFD54F) else Secondary)
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            QuickSlotButton("RELOAD", "R", Icons.Filled.Refresh, true, onReload, Modifier.weight(1f), "hud_reload_button")
-                            QuickSlotButton("SWAP", "Q", Icons.Filled.SwapHoriz, state.secondaryWeapon != null, onSwap, Modifier.weight(1f), "hud_swap_button")
+                            val canReload = state.isReloading || (activeWeapon.ammoInMag < weaponDef.magSize && activeWeapon.reserveAmmo > 0)
+                            QuickSlotButton(
+                                label = if (state.isReloading) "SYNC" else "RELOAD",
+                                count = "R",
+                                icon = Icons.Filled.Refresh,
+                                enabled = canReload,
+                                onClick = onReload,
+                                modifier = Modifier.weight(1f),
+                                tag = "hud_reload_button"
+                            )
+                            QuickSlotButton(
+                                label = "SWAP",
+                                count = "Q",
+                                icon = Icons.Filled.SwapHoriz,
+                                enabled = state.secondaryWeapon != null,
+                                onClick = {
+                                    if (state.secondaryWeapon != null) {
+                                        onSelectSlot(if (state.activeSlotIndex == 0) 1 else 0)
+                                    } else {
+                                        onSwap()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                tag = "hud_swap_button"
+                            )
                         }
                     }
 
                     if (state.settings.showTouchHud) {
+                        var firePressed by remember { mutableStateOf(false) }
+                        DisposableEffect(Unit) {
+                            onDispose { onFireChanged(false) }
+                        }
                         Column(
                             modifier = Modifier.graphicsLayer { alpha = state.settings.touchOpacity },
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // Compact ADS & Sprint toggle row above Fire trigger
-                            var sprinting by remember { mutableStateOf(false) }
-                            LaunchedEffect(state.isAds, state.isPaused) {
-                                if (state.isAds || state.isPaused) sprinting = false
-                            }
-                            DisposableEffect(Unit) {
-                                onDispose { onFireChanged(false) }
-                            }
+                            // Top tactical utility row: SHOVE [V] & DASH [X]
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                // ADS Aim-Down-Sights toggle
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(if (state.meleeReady) SurfaceLow.copy(alpha = 0.88f) else SurfaceLowest.copy(alpha = 0.55f))
+                                        .border(1.dp, if (state.meleeReady) Secondary else OutlineVariant.copy(alpha = 0.5f), CircleShape)
+                                        .clickable(enabled = state.meleeReady, onClick = onMelee)
+                                        .testTag("hud_melee_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Filled.PanTool,
+                                        contentDescription = "Melee Shove",
+                                        tint = if (state.meleeReady) Secondary else MutedSteel,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                state.isDashing -> Color(0xFF42E6FF).copy(alpha = 0.4f)
+                                                state.dashReady -> SurfaceLow.copy(alpha = 0.88f)
+                                                else -> SurfaceLowest.copy(alpha = 0.55f)
+                                            }
+                                        )
+                                        .border(1.dp, if (state.dashReady || state.isDashing) Color(0xFF42E6FF) else OutlineVariant.copy(alpha = 0.5f), CircleShape)
+                                        .clickable(enabled = state.dashReady, onClick = onDash)
+                                        .testTag("hud_dash_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Filled.FastForward,
+                                        contentDescription = "Tactical Dash",
+                                        tint = if (state.dashReady || state.isDashing) Color(0xFF42E6FF) else MutedSteel,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+
+                            // Middle row: ADS & Sprint toggle (synced directly with state.isSprinting)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Box(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
                                         .background(if (state.isAds) SecondaryContainer.copy(alpha = 0.45f) else SurfaceLow.copy(alpha = 0.85f))
                                         .border(1.5.dp, if (state.isAds) Secondary else OutlineVariant, CircleShape)
-                                        .clickable {
-                                            if (!state.isAds) sprinting = false
-                                            onAdsToggle()
-                                        }
+                                        .clickable { onAdsToggle() }
                                         .testTag("hud_ads_button"),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -889,37 +1062,73 @@ fun GameplayHudScreen(
                                     )
                                 }
 
-                                // Sprint toggle pill
                                 Box(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(if (sprinting && !state.isAds) Tertiary.copy(alpha = 0.35f) else SurfaceLow.copy(alpha = 0.85f))
-                                        .border(1.dp, if (sprinting && !state.isAds) Tertiary else OutlineVariant, CircleShape)
-                                        .clickable {
-                                            sprinting = !sprinting
-                                            onSprintChanged(sprinting)
-                                        }
+                                        .background(if (state.isSprinting && !state.isAds) Tertiary.copy(alpha = 0.35f) else SurfaceLow.copy(alpha = 0.85f))
+                                        .border(1.dp, if (state.isSprinting && !state.isAds) Tertiary else OutlineVariant, CircleShape)
+                                        .clickable { onSprintChanged(!state.isSprinting) }
                                         .testTag("hud_sprint_button"),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.AutoMirrored.Filled.DirectionsRun, contentDescription = "Sprint", tint = if (sprinting && !state.isAds) Tertiary else OnBgDark, modifier = Modifier.size(22.dp))
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.DirectionsRun,
+                                        contentDescription = "Sprint",
+                                        tint = if (state.isSprinting && !state.isAds) Tertiary else OnBgDark,
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
                             }
 
-                            // Circular Fire Trigger
+                            // Circular Fire Trigger with simultaneous drag-aim support & pressed scale feedback
                             Box(
                                 modifier = Modifier
                                     .size(78.dp)
+                                    .graphicsLayer {
+                                        val s = if (firePressed) 0.92f else 1f
+                                        scaleX = s
+                                        scaleY = s
+                                    }
                                     .clip(CircleShape)
-                                    .background(PrimaryContainer.copy(alpha = 0.88f))
-                                    .border(2.dp, Primary.copy(alpha = 0.85f), CircleShape)
+                                    .background(if (firePressed) Primary.copy(alpha = 0.92f) else PrimaryContainer.copy(alpha = 0.88f))
+                                    .border(2.dp, if (firePressed) Color(0xFFFFD54F) else Primary.copy(alpha = 0.85f), CircleShape)
                                     .pointerInput(Unit) {
                                         awaitPointerEventScope {
+                                            var trackedPointerId: PointerId? = null
+                                            var prevPos: Offset? = null
                                             while (true) {
                                                 val event = awaitPointerEvent()
-                                                val pressed = event.changes.any { it.pressed }
-                                                onFireChanged(pressed)
+                                                val activeChange = if (trackedPointerId != null) {
+                                                    event.changes.firstOrNull { it.id == trackedPointerId && it.pressed }
+                                                        ?: event.changes.firstOrNull { it.pressed }
+                                                } else {
+                                                    event.changes.firstOrNull { it.pressed }
+                                                }
+                                                val pressed = activeChange != null
+                                                if (activeChange != null) {
+                                                    val switchedPointer = trackedPointerId != activeChange.id
+                                                    trackedPointerId = activeChange.id
+                                                    val curr = activeChange.position
+                                                    if (!switchedPointer) {
+                                                        prevPos?.let { p ->
+                                                            val dx = curr.x - p.x
+                                                            val dy = curr.y - p.y
+                                                            if (dx != 0f || dy != 0f) {
+                                                                onLookDelta(dx * 0.0042f, -dy * 0.0032f)
+                                                            }
+                                                        }
+                                                    }
+                                                    prevPos = curr
+                                                    activeChange.consume()
+                                                } else {
+                                                    trackedPointerId = null
+                                                    prevPos = null
+                                                }
+                                                if (pressed != firePressed) {
+                                                    firePressed = pressed
+                                                    onFireChanged(pressed)
+                                                }
                                             }
                                         }
                                     }
@@ -942,7 +1151,12 @@ fun GameplayHudScreen(
 @Composable
 private fun VirtualMoveJoystick(onMove: (Float, Float) -> Unit) {
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
-    val maxRadius = 46f
+    val density = LocalDensity.current
+    val maxRadius = with(density) { 34.dp.toPx() }
+
+    DisposableEffect(Unit) {
+        onDispose { onMove(0f, 0f) }
+    }
 
     Box(
         modifier = Modifier
@@ -950,7 +1164,7 @@ private fun VirtualMoveJoystick(onMove: (Float, Float) -> Unit) {
             .clip(CircleShape)
             .background(SurfaceLowest.copy(alpha = 0.62f))
             .border(1.5.dp, OutlineVariant.copy(alpha = 0.85f), CircleShape)
-            .pointerInput(Unit) {
+            .pointerInput(maxRadius) {
                 detectDragGestures(
                     onDragEnd = {
                         knobOffset = Offset.Zero

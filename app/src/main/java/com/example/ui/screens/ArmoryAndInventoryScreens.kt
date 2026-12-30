@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backpack
 import androidx.compose.material.icons.filled.Lock
@@ -46,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -138,7 +140,17 @@ fun WeaponArmoryScreen(
             ) {
                 TacticalTabPill("ALL", selectedCategory == null, { selectedCategory = null })
                 WeaponCategory.entries.forEach { cat ->
-                    TacticalTabPill(cat.label, selectedCategory == cat, { selectedCategory = cat })
+                    TacticalTabPill(
+                        label = cat.label,
+                        selected = selectedCategory == cat,
+                        onClick = {
+                            selectedCategory = cat
+                            val nextList = GameCatalog.weapons.filter { it.category == cat }
+                            if (nextList.none { it.id == selectedWeaponId }) {
+                                nextList.firstOrNull()?.let { selectedWeaponId = it.id }
+                            }
+                        }
+                    )
                 }
             }
 
@@ -172,15 +184,23 @@ fun WeaponArmoryScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                     Text(
                                         text = def.name,
                                         fontFamily = ArchivoFamily,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp,
-                                        color = if (locked) MutedSteel else OnBgDark
+                                        color = if (locked) MutedSteel else OnBgDark,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                    Text(def.caliberLabel, style = MonoSmall.copy(fontSize = 10.sp), color = MutedSteel)
+                                    Text(
+                                        text = def.caliberLabel,
+                                        style = MonoSmall.copy(fontSize = 10.sp),
+                                        color = MutedSteel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                                 when {
                                     pri -> StatusBadge("PRIMARY [1]", Tertiary)
@@ -200,37 +220,55 @@ fun WeaponArmoryScreen(
                     containerColor = SurfaceLow.copy(alpha = 0.95f),
                     padding = PaddingValues(14.dp)
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column {
-                            Text(selectedDef.name, style = MaterialTheme.typography.headlineMedium, color = OnBgDark)
-                            Text("${selectedDef.category.label} // ${selectedDef.caliberLabel}", style = MonoSmall, color = Secondary)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = selectedDef.name,
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = OnBgDark,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${selectedDef.category.label} // ${selectedDef.caliberLabel}",
+                                    style = MonoSmall,
+                                    color = Secondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (ownedState != null) {
+                                StatusBadge("LVL 0${ownedState.level} / 05", Tertiary)
+                            } else if (isLocked) {
+                                StatusBadge("UNLOCKS WAVE ${selectedDef.unlockWave}", Primary, icon = Icons.Filled.Lock)
+                            } else {
+                                StatusBadge("AVAILABLE", Secondary)
+                            }
                         }
-                        if (ownedState != null) {
-                            StatusBadge("LVL 0${ownedState.level} / 05", Tertiary)
-                        } else if (isLocked) {
-                            StatusBadge("UNLOCKS WAVE ${selectedDef.unlockWave}", Primary, icon = Icons.Filled.Lock)
-                        } else {
-                            StatusBadge("AVAILABLE", Secondary)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(selectedDef.description, style = MaterialTheme.typography.bodyMedium, color = MutedSteel)
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            StatRow(
+                                "DAMAGE",
+                                "${effDamage.toInt()}" + if (selectedDef.pellets > 1) " x${selectedDef.pellets}" else "",
+                                (effDamage / 280f).coerceIn(0.1f, 1f),
+                                Primary,
+                                deltaText = if (ownedState != null && ownedState.level > 1) "+${(ownedState.level - 1) * 16}%" else null
+                            )
+                            StatRow("FIRING RATE", "${selectedDef.rpm} RPM", (selectedDef.rpm / 950f).coerceIn(0.1f, 1f), Secondary)
+                            StatRow("MAGAZINE CAPACITY", "${selectedDef.magSize} RDS", (selectedDef.magSize / 50f).coerceIn(0.1f, 1f), Tertiary)
+                            StatRow("RELOAD SPEED", "%.2f SEC".format(effReload), (1f - (effReload / 3.0f)).coerceIn(0.1f, 1f), Color(0xFF64B5F6))
                         }
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(selectedDef.description, style = MaterialTheme.typography.bodyMedium, color = MutedSteel)
+
                     Spacer(modifier = Modifier.height(10.dp))
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatRow(
-                            "DAMAGE",
-                            "${effDamage.toInt()}" + if (selectedDef.pellets > 1) " x${selectedDef.pellets}" else "",
-                            (effDamage / 280f).coerceIn(0.1f, 1f),
-                            Primary,
-                            deltaText = if (ownedState != null && ownedState.level > 1) "+${(ownedState.level - 1) * 16}%" else null
-                        )
-                        StatRow("FIRING RATE", "${selectedDef.rpm} RPM", (selectedDef.rpm / 950f).coerceIn(0.1f, 1f), Secondary)
-                        StatRow("MAGAZINE CAPACITY", "${selectedDef.magSize} RDS", (selectedDef.magSize / 50f).coerceIn(0.1f, 1f), Tertiary)
-                        StatRow("RELOAD SPEED", "%.2f SEC".format(effReload), (1f - (effReload / 3.0f)).coerceIn(0.1f, 1f), Color(0xFF64B5F6))
-                    }
-
-                    Spacer(modifier = Modifier.weight(1f))
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         when {
@@ -240,7 +278,7 @@ fun WeaponArmoryScreen(
                             ownedState == null -> {
                                 TacticalButton(
                                     text = "BUY & EQUIP — %,d CR".format(selectedDef.price),
-                                    onClick = { onBuyOrEquip(selectedDef.id, false) },
+                                    onClick = { onBuyOrEquip(selectedDef.id, state.secondaryWeapon == null) },
                                     style = TacticalButtonStyle.PRIMARY,
                                     enabled = state.credits >= selectedDef.price,
                                     modifier = Modifier.weight(1f)
@@ -317,7 +355,13 @@ fun InventoryBackpackScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Active equipped slots
-                Column(modifier = Modifier.weight(0.95f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text("ACTIVE EQUIPPED SLOTS (${if (secDef != null) 2 else 1} / 2)", style = MonoSmall, color = MutedSteel)
                     TacticalPanel(borderColor = Tertiary) {
                         StatusBadge("PRIMARY SLOT [1] // ${priDef.rarity}", Tertiary)

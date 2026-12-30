@@ -26,6 +26,8 @@ data class RenderBoss(
     val telegraphing: Boolean,
     val telegraphProgress: Float = 0f,
     val pendingAbility: Int = 0,
+    val telegraphTargetX: Float = x,
+    val telegraphTargetZ: Float = z,
     val charging: Boolean,
     val chargeDirX: Float,
     val chargeDirZ: Float,
@@ -52,7 +54,16 @@ data class RenderDefense(
     val z: Float,
     val yaw: Float,
     val kind: Int, // 0=turret, 1=drone, 2=ammo_station
-    val bob: Float
+    val bob: Float,
+    val ammoFraction: Float = 1f
+)
+
+data class RenderGrenade(
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val spin: Float,
+    val lifeFraction: Float
 )
 
 data class RenderTracer(
@@ -108,9 +119,13 @@ data class RenderFrame(
     val isPaused: Boolean = false,
     val recoilKick: Float = 0f,
     val reloadDip: Float = 0f,
+    val swapDip: Float = 0f,
+    val meleeSwing: Float = 0f,
     val muzzleFlash: Float = 0f,
     val adsBlend: Float = 0f,
     val screenShake: Float = 0f,
+    val isOvercharged: Boolean = false,
+    val isMagOverclocked: Boolean = false,
     val activeWeaponId: String = "mk18",
     val weaponColorR: Float = 0.36f,
     val weaponColorG: Float = 0.42f,
@@ -123,6 +138,7 @@ data class RenderFrame(
     val boss: RenderBoss? = null,
     val hazards: List<RenderHazard> = emptyList(),
     val defenses: List<RenderDefense> = emptyList(),
+    val grenades: List<RenderGrenade> = emptyList(),
     val tracers: List<RenderTracer> = emptyList(),
     val particles: List<RenderParticle> = emptyList(),
     val loot: List<RenderLoot> = emptyList(),

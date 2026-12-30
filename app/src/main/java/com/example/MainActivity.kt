@@ -127,10 +127,16 @@ class MainActivity : ComponentActivity() {
                     },
                     onLoadCheckpoint = { slotId ->
                         lifecycleScope.launch {
-                            val (pri, sec) = saveRepo.loadSavedWeaponIds(slotId)
-                            val (meds, traps) = saveRepo.loadSavedSupplies(slotId)
-                            val diff = saveRepo.loadSavedDifficulty(slotId)
-                            simulation.loadSavedGame(slotId, pri, sec, meds, traps, diff)
+                            val data = saveRepo.loadCheckpointData(slotId) ?: return@launch
+                            simulation.loadSavedGame(
+                                slotId = slotId,
+                                primaryId = data.primaryId,
+                                secondaryId = data.secondaryId,
+                                medkits = data.medkits,
+                                traps = data.traps,
+                                kills = data.kills,
+                                difficulty = data.difficulty
+                            )
                         }
                     },
                     onDeleteSlot = { slotId ->
@@ -143,7 +149,11 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     },
-                    onExitApp = { finish() }
+                    onExitApp = { finish() },
+                    onPauseGame = {
+                        pressedKeys.clear()
+                        simulation.pauseGame()
+                    }
                 )
             }
         }
@@ -152,11 +162,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        if (::audioEngine.isInitialized) audioEngine.isAppForeground = true
         if (::glView.isInitialized) glView.onResume()
     }
 
     override fun onPause() {
         pressedKeys.clear()
+        if (::audioEngine.isInitialized) audioEngine.isAppForeground = false
         // Hard-pause active gameplay when app loses focus
         if (::simulation.isInitialized) {
             simulation.setMoveInput(0f, 0f)
@@ -196,6 +208,11 @@ class MainActivity : ComponentActivity() {
         pressedKeys.add(keyCode)
         syncMoveFromKeys()
         return when (keyCode) {
+            KeyEvent.KEYCODE_1 -> { if (isFirstPress) simulation.selectWeaponSlot(0); true }
+            KeyEvent.KEYCODE_2 -> { if (isFirstPress) simulation.selectWeaponSlot(1); true }
+            KeyEvent.KEYCODE_G, KeyEvent.KEYCODE_3 -> { if (isFirstPress) simulation.triggerThrowGrenade(); true }
+            KeyEvent.KEYCODE_V -> { if (isFirstPress) simulation.triggerMeleeShove(); true }
+            KeyEvent.KEYCODE_X -> { if (isFirstPress) simulation.triggerDash(); true }
             KeyEvent.KEYCODE_R -> { if (isFirstPress) simulation.triggerReload(); true }
             KeyEvent.KEYCODE_Q -> { if (isFirstPress) simulation.triggerSwapWeapon(); true }
             KeyEvent.KEYCODE_E -> { if (isFirstPress) simulation.triggerInteract(); true }
@@ -211,7 +228,9 @@ class MainActivity : ComponentActivity() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (!::simulation.isInitialized) return super.onKeyUp(keyCode, event)
         pressedKeys.remove(keyCode)
-        syncMoveFromKeys()
+        if (simulation.uiState.value.screen == AppScreen.GAMEPLAY) {
+            syncMoveFromKeys()
+        }
         return when (keyCode) {
             KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_F -> { simulation.setFiring(false); true }
             KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> { simulation.setSprinting(false); true }
@@ -233,10 +252,28 @@ class MainActivity : ComponentActivity() {
         if (!::glView.isInitialized || preset == lastAppliedResolution) return
         lastAppliedResolution = preset
         glView.post {
+            val viewW = glView.width
+            val viewH = glView.height
+            val screenAspect = if (viewW > 0 && viewH > 0) {
+                (viewW.toFloat() / viewH.toFloat()).coerceIn(1.2f, 2.6f)
+            } else {
+                val dm = resources.displayMetrics
+                val maxD = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+                val minD = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+                (maxD.toFloat() / minD.toFloat()).coerceIn(1.2f, 2.6f)
+            }
             when (preset) {
                 ResolutionPreset.NATIVE_1080 -> glView.holder.setSizeFromLayout()
-                ResolutionPreset.BALANCED_900 -> glView.holder.setFixedSize(1600, 900)
-                ResolutionPreset.PERF_720 -> glView.holder.setFixedSize(1280, 720)
+                ResolutionPreset.BALANCED_900 -> {
+                    val h = 900
+                    val w = (h * screenAspect).toInt()
+                    glView.holder.setFixedSize(w, h)
+                }
+                ResolutionPreset.PERF_720 -> {
+                    val h = 720
+                    val w = (h * screenAspect).toInt()
+                    glView.holder.setFixedSize(w, h)
+                }
             }
         }
     }
@@ -257,7 +294,8 @@ private fun ZombieSiegeRoot(
     onTestSfx: (Float) -> Unit,
     onLoadCheckpoint: (Int) -> Unit,
     onDeleteSlot: (Int) -> Unit,
-    onExitApp: () -> Unit
+    onExitApp: () -> Unit,
+    onPauseGame: () -> Unit
 ) {
     val state by simulation.uiState.collectAsStateWithLifecycle()
 
@@ -272,6 +310,8 @@ private fun ZombieSiegeRoot(
                 glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
                 glView.requestRender()
             }
+        } else {
+            glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
         }
     }
 
@@ -311,10 +351,14 @@ private fun ZombieSiegeRoot(
                 onSprintChanged = { simulation.setSprinting(it) },
                 onReload = { simulation.triggerReload() },
                 onSwap = { simulation.triggerSwapWeapon() },
+                onSelectSlot = { simulation.selectWeaponSlot(it) },
+                onDash = { simulation.triggerDash() },
+                onMelee = { simulation.triggerMeleeShove() },
+                onThrowGrenade = { simulation.triggerThrowGrenade() },
                 onUseMedkit = { simulation.triggerUseMedkit() },
                 onDeployTrap = { simulation.triggerDeployTrap() },
                 onInteract = { simulation.triggerInteract() },
-                onPause = { simulation.pauseGame() },
+                onPause = onPauseGame,
                 onToggleTouchHud = {
                     val latest = simulation.uiState.value.settings
                     val nextTouch = !latest.showTouchHud

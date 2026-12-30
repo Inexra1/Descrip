@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -327,13 +329,15 @@ fun PauseMenuScreen(
         contentAlignment = Alignment.Center
     ) {
         TacticalPanel(
-            modifier = Modifier.width(460.dp),
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(0.92f),
             containerColor = SurfaceLow.copy(alpha = 0.96f),
             borderColor = Secondary.copy(alpha = 0.65f),
             padding = PaddingValues(18.dp)
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -491,7 +495,11 @@ fun GameOverScreen(
                     MetricTile("TIME", formatDuration(s?.survivalTimeSec ?: state.survivalTimeSec), Tertiary, Modifier.weight(1f))
                 }
                 if (!s?.newMedals.isNullOrEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(Icons.Filled.EmojiEvents, contentDescription = null, tint = Color(0xFFFFD54F), modifier = Modifier.size(16.dp))
                         Text("NEW MEDALS:", style = MonoSmall, color = Color(0xFFFFD54F))
                         s?.newMedals?.forEach { medalKey ->
@@ -552,27 +560,27 @@ fun ControlsScreen(onBack: () -> Unit) {
             modifier = Modifier.fillMaxSize().padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            TacticalPanel(modifier = Modifier.weight(1f)) {
+            TacticalPanel(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 Text("MOBILE LANDSCAPE TOUCH", style = MaterialTheme.typography.headlineSmall, color = Tertiary)
                 Spacer(modifier = Modifier.height(10.dp))
                 ControlLine("LEFT THUMBSTICK", "Move & strafe across Sector-04")
-                ControlLine("RIGHT SCREEN DRAG", "Look & aim camera")
-                ControlLine("FIRE BUTTON", "Hold to discharge active weapon")
+                ControlLine("RIGHT SCREEN / FIRE DRAG", "Look & aim (even while firing)")
+                ControlLine("DASH / SHOVE BUTTONS", "Evade w/ i-frames or stun/push back")
                 ControlLine("ADS / SCOPE", "Toggle precision zoom (AX-50 scope)")
-                ControlLine("RELOAD / SWAP", "Reload mag or switch Slot [1]/[2]")
-                ControlLine("[4] MED / [5] TRAP", "Use First Aid Kit or deploy Shock Trap")
-                ControlLine("INTERACT BUTTON", "Doors, relays, resupply, fortify")
+                ControlLine("RELOAD [SYNC ZONE]", "Tap R again inside glowing zone (+20%)")
+                ControlLine("[4] MED / [5] TRP / [G] EMP", "Heal, shock trap, or cryo-EMP charge")
+                ControlLine("INTERACT BUTTON", "Doors, relays, resupply, turret refill")
             }
-            TacticalPanel(modifier = Modifier.weight(1f)) {
+            TacticalPanel(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 Text("DESKTOP / HARDWARE KB+M", style = MaterialTheme.typography.headlineSmall, color = Secondary)
                 Spacer(modifier = Modifier.height(10.dp))
-                ControlLine("W / A / S / D", "Directional movement")
-                ControlLine("SHIFT", "Sprint / tactical evade")
-                ControlLine("SPACE / F", "Fire active weapon")
-                ControlLine("C / Z", "Toggle ADS precision zoom")
-                ControlLine("R / Q", "Reload / swap active slot")
-                ControlLine("E", "Interact (shoot cyan barrels to blast)")
-                ControlLine("ESC / P", "Toggle hard simulation pause")
+                ControlLine("W / A / S / D · SHIFT", "Move · Sprint (drains stamina)")
+                ControlLine("X / V", "Tactical Dash / Melee Shove stun")
+                ControlLine("SPACE / F · C / Z", "Fire weapon · Toggle ADS zoom")
+                ControlLine("1 / 2 · Q", "Direct weapon slot · Swap slots")
+                ControlLine("R (2x IN ZONE)", "Reload & Active Reload overclock")
+                ControlLine("G / 3 · 4 · 5", "Throw EMP · Medkit · Shock Trap")
+                ControlLine("E · ESC / P", "Interact / Refill Turret · Pause")
             }
         }
     }
@@ -582,10 +590,21 @@ fun ControlsScreen(onBack: () -> Unit) {
 private fun ControlLine(binding: String, action: String) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(binding, style = MonoMedium, color = Secondary)
-        Text(action, style = MaterialTheme.typography.bodyMedium, color = OnBgDark)
+        Text(
+            text = binding,
+            style = MonoMedium,
+            color = Secondary,
+            modifier = Modifier.weight(1f).padding(end = 8.dp)
+        )
+        Text(
+            text = action,
+            style = MaterialTheme.typography.bodyMedium,
+            color = OnBgDark,
+            modifier = Modifier.weight(1.1f)
+        )
     }
 }
 
@@ -599,7 +618,7 @@ fun StatisticsScreen(state: GameUiSnapshot, onBack: () -> Unit) {
             .background(BgDark)
             .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
-        ScreenHeaderBar("GAME STATISTICS", "Career telemetry & unlockable medals for Operator Vance-07.", onBack, { CreditsChip(state.credits) })
+        ScreenHeaderBar("GAME STATISTICS", "Career telemetry & unlockable medals for Operator Vance-07.", onBack, { StatusBadge("RUNS: ${c.runsPlayed}", Tertiary) })
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -710,7 +729,10 @@ fun LoadGameScreen(
     ) {
         ScreenHeaderBar("LOAD CHECKPOINT", "Choose one of 3 independent Sector-04 save slots.", onBack)
         Row(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

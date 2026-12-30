@@ -54,6 +54,7 @@ class GlGameRenderer(
 
     private var lastFrameNs = System.nanoTime()
     private var aspect = 16f / 9f
+    private var lastBoundBuf: FloatBuffer? = null
 
     private val vertexShaderCode = """
         uniform mat4 uMvp;
@@ -149,6 +150,7 @@ class GlGameRenderer(
 
         cubeBuf = createFloatBuffer(UNIT_CUBE_VERTS)
         planeBuf = createFloatBuffer(UNIT_PLANE_VERTS)
+        lastBoundBuf = null
         lastFrameNs = System.nanoTime()
     }
 
@@ -161,7 +163,7 @@ class GlGameRenderer(
     override fun onDrawFrame(gl: GL10?) {
         val targetFps = engine.uiState.value.settings.targetFps.coerceIn(30, 120)
         val nowBeforePace = System.nanoTime()
-        if (targetFps < 60 && lastFrameNs > 0L) {
+        if (lastFrameNs > 0L) {
             val minFrameNs = 1_000_000_000L / targetFps
             val elapsedNs = nowBeforePace - lastFrameNs
             if (elapsedNs < minFrameNs) {
@@ -178,7 +180,8 @@ class GlGameRenderer(
 
         val now = System.nanoTime()
         val rawDt = (now - lastFrameNs) / 1_000_000_000f
-        val dt = rawDt.coerceIn(0f, if (targetFps <= 60) 0.05f else 0.033f)
+        val maxDt = if (targetFps <= 60) 0.05f else 0.033f
+        val dt = if (rawDt > 0.25f) 0.016f else rawDt.coerceIn(0f, maxDt)
         lastFrameNs = now
 
         engine.step(dt)
@@ -191,6 +194,8 @@ class GlGameRenderer(
 
         GLES20.glClearColor(fogR, fogG, fogB, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        GLES20.glDepthMask(true)
+        lastBoundBuf = null
 
         GLES20.glUseProgram(program)
         GLES20.glUniform3f(uFogColor, fogR, fogG, fogB)
@@ -239,7 +244,7 @@ class GlGameRenderer(
             }
         }
 
-        Matrix.perspectiveM(projMatrix, 0, f.fovDeg.coerceIn(28f, 100f), aspect, 0.1f, 80f)
+        Matrix.perspectiveM(projMatrix, 0, f.fovDeg.coerceIn(28f, 108f), aspect, 0.1f, 80f)
         val cosP = cos(f.pitch)
         val lookX = f.camX + sin(f.yaw) * cosP
         val lookY = f.camY + sin(f.pitch)
@@ -290,15 +295,19 @@ class GlGameRenderer(
 
         // Multi-part interactive blast doors with bulkhead frame & status beacons
         for (d in f.doors) {
-            val yOff = if (d.isOpen) d.box.height + 1.45f else d.box.height * 0.5f
             // Heavy frame pillars & header
             drawBox(d.box.minX - 0.18f, 2.0f, d.box.centerZ, 0.38f, 4.0f, d.box.depth + 0.32f, 0, 0.20f, 0.23f, 0.26f, 1f, 0.05f)
             drawBox(d.box.maxX + 0.18f, 2.0f, d.box.centerZ, 0.38f, 4.0f, d.box.depth + 0.32f, 0, 0.20f, 0.23f, 0.26f, 1f, 0.05f)
             drawBox(d.box.centerX, 3.92f, d.box.centerZ, d.box.width + 0.72f, 0.42f, d.box.depth + 0.34f, 0, 0.18f, 0.21f, 0.24f, 1f, 0.05f)
-            // Twin sliding door leaf look
+            // Twin sliding door leaf look: retract neatly inside the ceiling header when open instead of poking into void
             val halfW = d.box.width * 0.49f
-            drawBox(d.box.centerX - halfW * 0.5f, yOff, d.box.centerZ, halfW, d.box.height, d.box.depth, texDoor, 1f, 1f, 1f, 1f, 0.12f)
-            drawBox(d.box.centerX + halfW * 0.5f, yOff, d.box.centerZ, halfW, d.box.height, d.box.depth, texDoor, 0.94f, 0.94f, 0.98f, 1f, 0.12f)
+            if (!d.isOpen) {
+                drawBox(d.box.centerX - halfW * 0.5f, d.box.height * 0.5f, d.box.centerZ, halfW, d.box.height, d.box.depth, texDoor, 1f, 1f, 1f, 1f, 0.12f)
+                drawBox(d.box.centerX + halfW * 0.5f, d.box.height * 0.5f, d.box.centerZ, halfW, d.box.height, d.box.depth, texDoor, 0.94f, 0.94f, 0.98f, 1f, 0.12f)
+            } else {
+                drawBox(d.box.centerX - halfW * 0.5f, 3.68f, d.box.centerZ, halfW, 0.24f, d.box.depth, texDoor, 0.7f, 0.76f, 0.78f, 1f, 0.10f)
+                drawBox(d.box.centerX + halfW * 0.5f, 3.68f, d.box.centerZ, halfW, 0.24f, d.box.depth, texDoor, 0.66f, 0.72f, 0.74f, 1f, 0.10f)
+            }
             // Lock beacon
             val beaconR = if (d.isOpen) 0.25f else 0.95f
             val beaconG = if (d.isOpen) 0.92f else 0.20f
@@ -325,8 +334,10 @@ class GlGameRenderer(
             // Rotating glowing relay core
             val bob = sin(f.simTime * 3.2f) * 0.12f
             drawRotatedBox(o.x, 2.28f + bob, o.z, 0.46f, 0.46f, 0.46f, f.simTime * 1.4f, r, g, b, 1f, 0.92f)
-            // Vertical locator beacon shaft
+            // Vertical locator beacon shaft (translucent pass without depth write)
+            GLES20.glDepthMask(false)
             drawBox(o.x, 3.2f, o.z, 0.09f, 1.9f, 0.09f, 0, r, g, b, 0.26f, 1f)
+            GLES20.glDepthMask(true)
         }
 
         // Resupply crates with readiness strip
@@ -354,10 +365,13 @@ class GlGameRenderer(
             // Amber hazard collar
             drawBox(b.x, 0.58f, b.z, 0.78f, 0.11f, 0.78f, 0, 0.98f, 0.66f, 0.12f, 1f, 0.42f)
             // Subtle floor ring telegraph around volatile barrel
+            GLES20.glDepthMask(false)
             drawFloorRing(b.x, b.z, 0.95f, 0.08f, coreR, coreG, coreB, 0.34f * pulse, 12)
+            GLES20.glDepthMask(true)
         }
 
-        // Hazards with crisp octagonal floor warning rings
+        // Hazards with crisp octagonal floor warning rings (no depth write for translucency)
+        GLES20.glDepthMask(false)
         for (h in f.hazards) {
             when (h.kind) {
                 0 -> {
@@ -388,6 +402,7 @@ class GlGameRenderer(
                 }
             }
         }
+        GLES20.glDepthMask(true)
 
         // Defenses (multi-part turret, drone, ammo station)
         for (d in f.defenses) {
@@ -395,7 +410,20 @@ class GlGameRenderer(
                 0 -> {
                     drawBox(d.x, 0.12f, d.z, 0.85f, 0.24f, 0.85f, 0, 0.20f, 0.23f, 0.26f, 1f, 0.05f)
                     drawBox(d.x, 0.62f, d.z, 0.36f, 0.88f, 0.36f, 0, 0.26f, 0.30f, 0.34f, 1f, 0.08f)
-                    drawRotatedBox(d.x, 1.18f, d.z, 0.46f, 0.30f, 0.92f, d.yaw, 0.60f, 0.84f, 0.66f, 0.35f)
+                    val frac = d.ammoFraction.coerceIn(0f, 1f)
+                    val active = frac > 0.01f
+                    drawRotatedBox(
+                        d.x, 1.18f, d.z, 0.46f, 0.30f, 0.92f, d.yaw,
+                        if (active) 0.60f else 0.42f,
+                        if (active) 0.84f else 0.36f,
+                        if (active) 0.66f else 0.36f,
+                        if (active) 0.35f else 0.12f
+                    )
+                    // Ammo status light strip on turret housing
+                    val ar = if (frac <= 0.01f) 0.95f else if (frac < 0.35f) 0.98f else 0.25f
+                    val ag = if (frac <= 0.01f) 0.20f else if (frac < 0.35f) 0.68f else 0.95f
+                    val ab = if (frac <= 0.01f) 0.18f else if (frac < 0.35f) 0.16f else 0.72f
+                    drawBox(d.x, 1.38f, d.z, 0.42f * frac.coerceAtLeast(0.16f), 0.06f, 0.18f, 0, ar, ag, ab, 1f, 0.95f)
                 }
                 1 -> {
                     val y = 2.05f + sin(d.bob) * 0.15f
@@ -408,15 +436,32 @@ class GlGameRenderer(
             }
         }
 
+        // Thrown Cryo-EMP grenades
+        for (g in f.grenades) {
+            val pulse = 0.6f + 0.4f * sin(f.simTime * 22f)
+            drawOrientedBox(g.x, g.y, g.z, 0.20f, 0.20f, 0.20f, g.spin, g.spin * 57f, 0.26f, 0.92f * pulse, 1.0f, 0.95f)
+            GLES20.glDepthMask(false)
+            drawFloorRing(g.x, g.z, 0.42f + (1f - g.lifeFraction) * 0.35f, 0.07f, 0.28f, 0.92f, 1.0f, 0.48f * pulse, 10, y = 0.05f)
+            GLES20.glDepthMask(true)
+        }
+
         // Loot pickups
         for (l in f.loot) {
             val y = 0.44f + sin(l.bob) * 0.12f
             val (r, g, b) = when (l.kind) {
                 0 -> Triple(1.0f, 0.72f, 0.25f)
                 1 -> Triple(0.48f, 0.85f, 0.98f)
+                3 -> Triple(1.0f, 0.92f, 0.28f)
                 else -> Triple(0.42f, 0.94f, 0.56f)
             }
-            drawRotatedBox(l.x, y, l.z, 0.38f, 0.38f, 0.38f, l.bob * 0.8f, r, g, b, 0.95f)
+            val sz = if (l.kind == 3) 0.48f else 0.38f
+            val em = if (l.kind == 3) 1.0f else 0.95f
+            drawRotatedBox(l.x, y, l.z, sz, sz, sz, l.bob * (if (l.kind == 3) 1.8f else 0.8f), r, g, b, em)
+            if (l.kind == 3) {
+                GLES20.glDepthMask(false)
+                drawFloorRing(l.x, l.z, 0.65f, 0.08f, 0.25f, 0.95f, 1.0f, 0.65f, 12, y = 0.06f)
+                GLES20.glDepthMask(true)
+            }
         }
 
         // Enemies (articulated multi-part silhouettes)
@@ -429,10 +474,13 @@ class GlGameRenderer(
             drawBoss(
                 b.x, b.z, b.yaw, b.type, b.hitFlash, b.animPhase,
                 b.telegraphing, b.telegraphProgress, b.pendingAbility,
+                b.telegraphTargetX, b.telegraphTargetZ,
                 b.charging, b.chargeDirX, b.chargeDirZ, f.simTime
             )
         }
 
+        // Translucent FX pass (tracers, impact sparks, atmospheric dust) without depth writes
+        GLES20.glDepthMask(false)
         // Enhanced 3D pitch-accurate energy tracers with glowing inner core (non-graphic!)
         for (t in f.tracers) {
             val mx = (t.x1 + t.x2) * 0.5f
@@ -458,8 +506,24 @@ class GlGameRenderer(
 
         // Drifting atmospheric dust motes suspended in Sector-04 air (strictly driven by simTime)
         drawDustMotes(f)
+        GLES20.glDepthMask(true)
 
         // Multi-part first-person weapon viewmodel for all 6 weapons
+        // Reset fog, camera, and lighting uniforms to view space so the gun stays crisp in every room
+        GLES20.glUniform3f(uCamPos, 0f, 0f, 0f)
+        GLES20.glUniform1f(uFogEnd, 500f)
+        GLES20.glUniform3f(uLight0Pos, 0.55f, 0.85f, 0.65f)
+        GLES20.glUniform3f(uLight0Col, 0.68f, 0.72f, 0.78f)
+        val vmFlash = f.muzzleFlash
+        GLES20.glUniform3f(uLight1Pos, 0.12f, -0.05f, -0.95f)
+        if (vmFlash > 0.05f) {
+            val isArc = f.activeWeaponId == "xr9"
+            GLES20.glUniform3f(uLight1Col, (if (isArc) 0.35f else 1.25f) * vmFlash, (if (isArc) 1.05f else 0.88f) * vmFlash, (if (isArc) 1.25f else 0.45f) * vmFlash)
+        } else {
+            GLES20.glUniform3f(uLight1Col, 0f, 0f, 0f)
+        }
+        GLES20.glUniform3f(uLight2Pos, -0.6f, 0.2f, 0.4f)
+        GLES20.glUniform3f(uLight2Col, 0.20f, 0.26f, 0.32f)
         WeaponViewmodels.draw(f, projMatrix, viewMatrix, vpMatrix, modelMatrix, mvpMatrix) { t, r, g, b, a, em ->
             drawRawCube(t, r, g, b, a, em)
         }
@@ -478,14 +542,16 @@ class GlGameRenderer(
         for ((tx, tz) in tanks) {
             drawBox(tx, 0.35f, tz, 1.3f, 0.7f, 1.3f, 0, 0.18f, 0.22f, 0.26f, 1f, 0.05f)
             drawBox(tx, 3.3f, tz, 1.3f, 0.5f, 1.3f, 0, 0.18f, 0.22f, 0.26f, 1f, 0.05f)
-            // Translucent glowing bio-fluid core
-            drawBox(tx, 1.9f, tz, 0.88f, 2.4f, 0.88f, 0, 0.32f * bioPulse, 0.82f * bioPulse, 0.38f * bioPulse, 0.42f, 0.85f)
-            // Specimen silhouette inside tank
+            // Specimen silhouette inside tank (drawn opaque before translucent fluid)
             val floatY = 1.9f + sin(simTime * 1.4f + tx) * 0.12f
-            drawBox(tx, floatY, tz, 0.34f, 0.95f, 0.28f, 0, 0.14f, 0.24f, 0.18f, 0.9f, 0.25f)
+            drawBox(tx, floatY, tz, 0.34f, 0.95f, 0.28f, 0, 0.14f, 0.24f, 0.18f, 1f, 0.25f)
             // Steel strut ribs
             drawBox(tx - 0.52f, 1.9f, tz - 0.52f, 0.1f, 2.5f, 0.1f, 0, 0.28f, 0.32f, 0.36f, 1f, 0.05f)
             drawBox(tx + 0.52f, 1.9f, tz + 0.52f, 0.1f, 2.5f, 0.1f, 0, 0.28f, 0.32f, 0.36f, 1f, 0.05f)
+            // Translucent glowing bio-fluid core without depth write so specimen stays visible
+            GLES20.glDepthMask(false)
+            drawBox(tx, 1.9f, tz, 0.88f, 2.4f, 0.88f, 0, 0.32f * bioPulse, 0.82f * bioPulse, 0.38f * bioPulse, 0.42f, 0.85f)
+            GLES20.glDepthMask(true)
         }
 
         // Wall-mounted research consoles with glowing terminal screens
@@ -517,9 +583,11 @@ class GlGameRenderer(
         val torsoW = type.radius * 1.45f
         val torsoH = type.height * 0.48f
         val headY = type.height * 0.85f + bob
-        // Articulated legs
-        drawRotatedBox(x - cos(yaw) * 0.16f, 0.36f, z + sin(yaw) * 0.16f + swing * 0.3f, torsoW * 0.30f, 0.72f, torsoW * 0.36f, yaw, r * 0.6f, g * 0.6f, b * 0.6f, 0.05f)
-        drawRotatedBox(x + cos(yaw) * 0.16f, 0.36f, z - sin(yaw) * 0.16f - swing * 0.3f, torsoW * 0.30f, 0.72f, torsoW * 0.36f, yaw, r * 0.6f, g * 0.6f, b * 0.6f, 0.05f)
+        // Articulated legs (stride along enemy facing vector)
+        val strideX = sin(yaw) * (swing * 0.3f)
+        val strideZ = cos(yaw) * (swing * 0.3f)
+        drawRotatedBox(x - cos(yaw) * 0.16f + strideX, 0.36f, z + sin(yaw) * 0.16f + strideZ, torsoW * 0.30f, 0.72f, torsoW * 0.36f, yaw, r * 0.6f, g * 0.6f, b * 0.6f, 0.05f)
+        drawRotatedBox(x + cos(yaw) * 0.16f - strideX, 0.36f, z - sin(yaw) * 0.16f - strideZ, torsoW * 0.30f, 0.72f, torsoW * 0.36f, yaw, r * 0.6f, g * 0.6f, b * 0.6f, 0.05f)
         // Torso & shoulders
         drawRotatedBox(x, 0.72f + torsoH * 0.5f + bob, z, torsoW, torsoH, torsoW * 0.6f, yaw, r, g, b, hitFlash * 0.8f)
         drawRotatedBox(x, 0.72f + torsoH * 0.82f + bob, z, torsoW * 1.24f, torsoH * 0.26f, torsoW * 0.66f, yaw, r * 0.82f, g * 0.82f, b * 0.82f, hitFlash * 0.6f)
@@ -540,6 +608,7 @@ class GlGameRenderer(
         x: Float, z: Float, yaw: Float, type: BossType,
         hitFlash: Float, phase: Float, telegraphing: Boolean,
         telegraphProgress: Float, pendingAbility: Int,
+        telegraphTargetX: Float, telegraphTargetZ: Float,
         charging: Boolean, chargeDx: Float, chargeDz: Float,
         simTime: Float
     ) {
@@ -551,7 +620,8 @@ class GlGameRenderer(
         val em = if (telegraphing || charging) 0.92f else hitFlash * 0.85f
         val bob = sin(phase) * 0.11f
 
-        // Always render a subtle boss presence ring on the floor
+        // Always render a subtle boss presence ring on the floor (no depth write)
+        GLES20.glDepthMask(false)
         drawFloorRing(x, z, type.radius * 1.45f, 0.08f, ar, ag, ab, 0.42f, 16)
 
         // 3D Floor telegraph warning geometry matching the incoming signature ability
@@ -575,15 +645,16 @@ class GlGameRenderer(
                     drawRotatedBox(x + sideX + chargeDx * (laneLen * 0.5f), 0.07f, z + sideZ + chargeDz * (laneLen * 0.5f), 0.14f, 0.06f, laneLen, lYaw, 1.0f, 0.32f, 0.24f, 1f, 0.92f)
                     drawRotatedBox(x - sideX + chargeDx * (laneLen * 0.5f), 0.07f, z - sideZ + chargeDz * (laneLen * 0.5f), 0.14f, 0.06f, laneLen, lYaw, 1.0f, 0.32f, 0.24f, 1f, 0.92f)
                 }
-                3 -> { // Toxic Vent: bubbling bio-green containment perimeter
-                    drawFloorRing(x, z, 3.6f, 0.20f, 0.56f, 0.96f, 0.22f, 0.88f * pulse, 20)
-                    drawFloorRing(x, z, (0.8f + telegraphProgress * 2.8f), 0.22f, 0.72f, 1.0f, 0.38f, 0.65f, 16)
+                3 -> { // Toxic Vent: draw at actual predicted drop coordinates matching 2.8m pool radius
+                    drawFloorRing(telegraphTargetX, telegraphTargetZ, 2.8f, 0.20f, 0.56f, 0.96f, 0.22f, 0.88f * pulse, 20)
+                    drawFloorRing(telegraphTargetX, telegraphTargetZ, (0.6f + telegraphProgress * 2.2f), 0.22f, 0.72f, 1.0f, 0.38f, 0.65f, 16)
                 }
             }
         } else if (charging && (type == BossType.THE_CHARGER || type == BossType.THE_OVERLORD)) {
             val lYaw = kotlin.math.atan2(chargeDx, chargeDz)
             drawRotatedBox(x + chargeDx * 4.5f, 0.07f, z + chargeDz * 4.5f, 2.0f, 0.05f, 9f, lYaw, 1.0f, 0.18f, 0.14f, 1f, 0.55f)
         }
+        GLES20.glDepthMask(true)
 
         val w = type.radius * 1.52f
         val h = type.height
@@ -615,15 +686,16 @@ class GlGameRenderer(
         val mr = if (f.isHorde) 1.0f else if (f.isBoss) 0.98f else 0.72f
         val mg = if (f.isHorde) 0.58f else if (f.isBoss) 0.76f else 0.88f
         val mb = if (f.isHorde) 0.52f else if (f.isBoss) 0.44f else 0.78f
+        val span = 18f
         val count = 26
         for (i in 0 until count) {
             val seed = i * 1.618034f
-            val baseX = ((seed * 7.3f) % 18f) - 9f
-            val baseZ = ((seed * 11.7f) % 18f) - 9f
-            val driftX = sin(t * 0.35f + seed * 3.1f) * 0.85f
-            val driftZ = cos(t * 0.28f + seed * 2.4f) * 0.85f
-            val mx = f.camX + baseX + driftX
-            val mz = f.camZ + baseZ + driftZ
+            val worldX = seed * 7.3f + sin(t * 0.35f + seed * 3.1f) * 0.85f
+            val worldZ = seed * 11.7f + cos(t * 0.28f + seed * 2.4f) * 0.85f
+            val relX = (((worldX - f.camX) % span) + span) % span - span * 0.5f
+            val relZ = (((worldZ - f.camZ) % span) + span) % span - span * 0.5f
+            val mx = f.camX + relX
+            val mz = f.camZ + relZ
             val my = 0.6f + ((seed * 3.7f + t * 0.14f) % 3.1f)
             val twinkle = 0.18f + 0.18f * sin(t * 1.8f + seed * 5.2f)
             val sz = 0.028f + (i % 3) * 0.012f
@@ -713,6 +785,8 @@ class GlGameRenderer(
     }
 
     private fun bindVertexBuffer(buf: FloatBuffer) {
+        if (buf === lastBoundBuf) return
+        lastBoundBuf = buf
         val stride = 8 * 4
         buf.position(0)
         GLES20.glEnableVertexAttribArray(aPos)
@@ -732,6 +806,20 @@ class GlGameRenderer(
         GLES20.glAttachShader(p, vs)
         GLES20.glAttachShader(p, fs)
         GLES20.glLinkProgram(p)
+        val linked = IntArray(1)
+        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, linked, 0)
+        if (linked[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(p)
+            android.util.Log.e("GlGameRenderer", "Program link failed: $log")
+            GLES20.glDeleteProgram(p)
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            return 0
+        }
+        GLES20.glDetachShader(p, vs)
+        GLES20.glDetachShader(p, fs)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
         return p
     }
 
@@ -739,6 +827,14 @@ class GlGameRenderer(
         val s = GLES20.glCreateShader(type)
         GLES20.glShaderSource(s, code)
         GLES20.glCompileShader(s)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(s)
+            android.util.Log.e("GlGameRenderer", "Shader compile failed ($type): $log")
+            GLES20.glDeleteShader(s)
+            return 0
+        }
         return s
     }
 

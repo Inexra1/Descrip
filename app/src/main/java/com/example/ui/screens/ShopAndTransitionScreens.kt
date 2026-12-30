@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Bolt
@@ -38,6 +40,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -86,8 +89,9 @@ fun WaveTransitionScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.safeDrawing)
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column {
@@ -111,7 +115,14 @@ fun WaveTransitionScreen(
 
             TacticalPanel(borderColor = Secondary.copy(alpha = 0.6f), padding = PaddingValues(12.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("INCOMING: WAVE %02d".format(summary?.nextWave ?: (state.wave + 1)), style = MaterialTheme.typography.headlineSmall, color = Secondary)
+                    Text(
+                        text = "INCOMING: WAVE %02d".format(summary?.nextWave ?: (state.wave + 1)),
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = Secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
                     StatusBadge(
                         text = "BOSS IN ${summary?.wavesUntilBoss ?: 1} WAVE(S): ${summary?.nextBossName ?: "THE BRUTE"}",
                         accentColor = Primary,
@@ -207,7 +218,12 @@ fun PreparationShopScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Main terminal tiles
-                Column(modifier = Modifier.weight(1.4f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         TacticalPanel(modifier = Modifier.weight(1f)) {
                             StatusBadge("ARMORY & LOADOUT", Tertiary)
@@ -217,11 +233,25 @@ fun PreparationShopScreen(
                             TacticalButton("OPEN ARMORY", onOpenArmory, style = TacticalButtonStyle.TERTIARY, modifier = Modifier.fillMaxWidth(), tag = "shop_armory_button")
                         }
                         TacticalPanel(modifier = Modifier.weight(1f)) {
+                            val pd = GameCatalog.getWeapon(state.primaryWeapon.defId)
+                            val priNeedsAmmo = state.primaryWeapon.ammoInMag < pd.magSize || state.primaryWeapon.reserveAmmo < pd.maxReserve
+                            val secNeedsAmmo = state.secondaryWeapon?.let {
+                                val sd = GameCatalog.getWeapon(it.defId)
+                                it.ammoInMag < sd.magSize || it.reserveAmmo < sd.maxReserve
+                            } ?: false
+                            val needsAmmo = priNeedsAmmo || secNeedsAmmo
                             StatusBadge("AMMUNITION", Secondary, icon = Icons.Filled.Bolt)
                             Spacer(modifier = Modifier.height(4.dp))
                             Text("Refills both equipped magazines and full reserve ammo.", style = MaterialTheme.typography.bodySmall, color = MutedSteel)
                             Spacer(modifier = Modifier.height(8.dp))
-                            TacticalButton("REFILL ALL — 240 CR", onRefillAmmo, style = TacticalButtonStyle.SECONDARY, enabled = state.credits >= 240, modifier = Modifier.fillMaxWidth(), tag = "shop_refill_ammo_button")
+                            TacticalButton(
+                                text = if (needsAmmo) "REFILL ALL — 240 CR" else "AMMO FULL",
+                                onClick = onRefillAmmo,
+                                style = TacticalButtonStyle.SECONDARY,
+                                enabled = needsAmmo && state.credits >= 240,
+                                modifier = Modifier.fillMaxWidth(),
+                                tag = "shop_refill_ammo_button"
+                            )
                         }
                     }
 
@@ -236,7 +266,7 @@ fun PreparationShopScreen(
                         TacticalPanel(modifier = Modifier.weight(1f)) {
                             StatusBadge("DEFENSE EQUIPMENT", Tertiary, icon = Icons.Filled.Security)
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text("Turrets (${state.activeTurrets}/2), Traps, Barricades, Drone, Shield.", style = MaterialTheme.typography.bodySmall, color = MutedSteel)
+                            Text("Turrets (${state.activeTurrets}/${state.maxTurrets}), Traps, Barricades, Drone, Shield.", style = MaterialTheme.typography.bodySmall, color = MutedSteel)
                             Spacer(modifier = Modifier.height(8.dp))
                             TacticalButton("DEFENSE SHOP", onOpenDefense, style = TacticalButtonStyle.GHOST, modifier = Modifier.fillMaxWidth(), tag = "shop_defense_button")
                         }
@@ -263,7 +293,12 @@ fun PreparationShopScreen(
                 }
 
                 // Right loadout sidebar + Escalation Rule
-                TacticalPanel(modifier = Modifier.weight(0.7f), containerColor = SurfaceLow.copy(alpha = 0.96f)) {
+                TacticalPanel(
+                    modifier = Modifier
+                        .weight(0.7f)
+                        .verticalScroll(rememberScrollState()),
+                    containerColor = SurfaceLow.copy(alpha = 0.96f)
+                ) {
                     Text("EQUIPPED LOADOUT", style = MaterialTheme.typography.headlineSmall, color = OnBgDark)
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("PRIMARY [1]", style = MonoSmall, color = Tertiary)
@@ -337,17 +372,23 @@ fun MedicalShopScreen(
                             Text(item.description, style = MaterialTheme.typography.bodySmall, color = MutedSteel)
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                "BASE: %,d CR   //   NEXT: %,d CR".format(item.basePrice, nextPrice),
+                                text = if (maxed) "MAX LEVEL REACHED (${item.maxPurchases}/${item.maxPurchases})" else "BASE: %,d CR   //   NEXT: %,d CR".format(item.basePrice, nextPrice),
                                 style = MonoSmall,
-                                color = Secondary
+                                color = if (maxed) Tertiary else Secondary
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
+                        val medDisabledLabel = when {
+                            maxed -> "MAXED"
+                            item == MedicalItemType.ADVANCED_MEDKIT && state.hp >= state.maxHp && !state.toxicExposure -> "FULL HP"
+                            item == MedicalItemType.HEALTH_BOOSTER && state.shield >= state.maxShield -> "FULL SHIELD"
+                            else -> null
+                        }
                         TacticalButton(
-                            text = if (maxed) "MAXED" else "BUY — %,d CR".format(currPrice),
+                            text = medDisabledLabel ?: "BUY — %,d CR".format(currPrice),
                             onClick = { onBuy(item) },
                             style = TacticalButtonStyle.PRIMARY,
-                            enabled = !maxed && state.credits >= currPrice,
+                            enabled = medDisabledLabel == null && state.credits >= currPrice,
                             tag = "med_buy_${item.name.lowercase()}"
                         )
                     }
@@ -385,8 +426,10 @@ fun DefenseShopScreen(
         ) {
             items(DefenseItemType.entries) { item ->
                 val disabledReason = when (item) {
-                    DefenseItemType.AUTOMATED_TURRET -> if (state.activeTurrets >= 2) "LIMIT REACHED" else null
+                    DefenseItemType.AUTOMATED_TURRET -> if (state.activeTurrets >= state.maxTurrets) "LIMIT REACHED" else null
                     DefenseItemType.SUPPORT_DRONE -> if (state.droneActive) "ACTIVE" else null
+                    DefenseItemType.PORTABLE_SHIELD -> if (state.shield >= state.maxShield) "FULL SHIELD" else null
+                    DefenseItemType.REINFORCED_BARRICADE -> if (state.allBarricadesFull) "FULL INTEGRITY" else null
                     else -> null
                 }
                 TacticalPanel(padding = PaddingValues(12.dp)) {

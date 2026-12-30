@@ -228,4 +228,471 @@ class ZombieSiegeCoreTest {
             sealedLabEnemies.isEmpty()
         )
     }
+
+    @Test
+    fun collisionSystem_pointBlankRayAndLineOfSightWork() {
+        val pbDist = CollisionSystem.rayCylinderDistance(
+            ox = 0f, oy = 1.4f, oz = 0f,
+            dx = 0f, dy = 0f, dz = -1f,
+            cx = 0f, cz = -0.2f, radius = 0.5f, height = 2.0f
+        )
+        assertEquals("Point-blank shot inside target cylinder should register distance 0", 0f, pbDist, 0.001f)
+
+        val wall = Aabb(-2f, -4f, 2f, -3f, 4f, "wall")
+        assertFalse(
+            "Wall between points must block LOS",
+            CollisionSystem.hasLineOfSight(0f, 1.5f, 0f, 0f, 1.5f, -6f, listOf(wall))
+        )
+        assertTrue(
+            "Clear path without wall must allow LOS",
+            CollisionSystem.hasLineOfSight(0f, 1.5f, 0f, 5f, 1.5f, -6f, listOf(wall))
+        )
+    }
+
+    @Test
+    fun dash_consumesStaminaFreezesOnPauseAndEntersCooldown() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        engine.setMoveInput(0f, -1f)
+        val startZ = engine.currentRenderFrame.camZ
+        engine.triggerDash()
+        assertTrue("Dash should set isDashing", engine.uiState.value.isDashing)
+        assertFalse("Dash should enter cooldown immediately", engine.uiState.value.dashReady)
+        assertTrue("Dash should consume stamina", engine.uiState.value.stamina < 1f)
+
+        repeat(4) { engine.step(0.05f) }
+        val dashedZ = engine.currentRenderFrame.camZ
+        assertTrue("Dash should move player forward rapidly", dashedZ < startZ - 0.8f)
+
+        // Verify pause freezes dash cooldown
+        engine.pauseGame()
+        val pausedCd = engine.uiState.value.dashCooldownFraction
+        repeat(20) { engine.step(0.05f) }
+        assertEquals(pausedCd, engine.uiState.value.dashCooldownFraction, 0.0001f)
+    }
+
+    @Test
+    fun cryoEmpGrenade_throwsBouncesAndDetonates() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        val initialGrenades = engine.uiState.value.grenadeCount
+        assertTrue("Player should start with Cryo-EMP charges", initialGrenades > 0)
+
+        engine.triggerThrowGrenade()
+        assertEquals(initialGrenades - 1, engine.uiState.value.grenadeCount)
+        assertTrue("Thrown grenade should appear in render frame", engine.currentRenderFrame.grenades.isNotEmpty())
+
+        repeat(45) { engine.step(0.05f) }
+        assertTrue("Grenade should detonate after fuse time", engine.currentRenderFrame.grenades.isEmpty())
+    }
+
+    @Test
+    fun activeReloadSweetSpot_instantCompletesAndOverclocksMagazine() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        // Spend a few shots so reload is allowed
+        engine.setFiring(true)
+        repeat(8) { engine.step(0.05f) }
+        engine.setFiring(false)
+        assertTrue(engine.uiState.value.primaryWeapon.ammoInMag < GameCatalog.getWeapon("mk18").magSize)
+
+        engine.triggerReload()
+        assertTrue("Reload should begin", engine.uiState.value.isReloading)
+
+        // Advance until reloadProgress sits comfortably inside sweet spot (0.42..0.72)
+        var safety = 0
+        while (engine.uiState.value.reloadProgress < 0.50f && safety < 80) {
+            engine.step(0.02f)
+            safety++
+        }
+        assertTrue("Should reach sweet-spot reload window", engine.uiState.value.reloadProgress in 0.42f..0.72f)
+
+        engine.triggerReload()
+        assertFalse("Active reload should finish immediately", engine.uiState.value.isReloading)
+        assertTrue("Successful active reload should overclock magazine", engine.uiState.value.isMagOverclocked)
+        assertEquals(GameCatalog.getWeapon("mk18").magSize, engine.uiState.value.primaryWeapon.ammoInMag)
+    }
+
+    @Test
+    fun meleeShove_triggersSwingAndCooldown() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        assertTrue(engine.uiState.value.meleeReady)
+        engine.triggerMeleeShove()
+        assertFalse("Melee shove should enter cooldown", engine.uiState.value.meleeReady)
+        assertTrue("Melee swing animation should be active", engine.currentRenderFrame.meleeSwing > 0f)
+    }
+
+    @Test
+    fun shopGuards_preventWastingCreditsAtFullHpOrFullShield() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        val startCredits = engine.uiState.value.credits
+        // Full HP & not toxic -> buying ADVANCED_MEDKIT must be blocked
+        engine.buyMedicalItem(com.example.data.MedicalItemType.ADVANCED_MEDKIT)
+        assertEquals(startCredits, engine.uiState.value.credits)
+    }
+
+    @Test
+    fun navigationGrid_escapesBlockedPaddedCellToNearestOpenSide() {
+        val grid = NavigationGrid()
+        // Thin horizontal wall blocking row around z=0; target is north of the wall at z=-4
+        val wall = Aabb(-4f, -0.4f, 4f, 0.4f, 4f, "thin_wall")
+        grid.updateFlowField(targetX = 0f, targetZ = -4f, solidObstacles = listOf(wall), doorStateHash = 7)
+        // Place entity inside the wall's south padding side (z=+0.35 -> still inside padded blocked cell)
+        val (sx, sz) = grid.getSteeringDirection(fromX = 0f, fromZ = 0.35f, targetX = 0f, targetZ = -4f)
+        val lenSq = sx * sx + sz * sz
+        assertTrue("Escape steering vector should be normalized", lenSq in 0.8f..1.2f)
+        assertTrue("Should step outward to the nearest open south cell (sz > 0) rather than through the wall", sz > 0.2f)
+    }
+
+    @Test
+    fun setSprinting_ignoredWhilePausedAndPreservesAds() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        engine.setAds(true)
+        assertTrue(engine.uiState.value.isAds)
+
+        engine.pauseGame()
+        engine.setSprinting(true)
+        engine.resumeGame()
+
+        assertTrue("ADS should stay enabled when sprint input arrived while paused", engine.uiState.value.isAds)
+        assertFalse("Sprint must remain false after ignored paused input", engine.uiState.value.isSprinting)
+    }
+
+    @Test
+    fun weaponSlotEdits_clearStaleReloadAndOverclockState() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        engine.setFiring(true)
+        repeat(8) { engine.step(0.05f) }
+        engine.setFiring(false)
+
+        engine.triggerReload()
+        var safety = 0
+        while (engine.uiState.value.reloadProgress < 0.50f && safety < 80) {
+            engine.step(0.02f)
+            safety++
+        }
+        engine.triggerReload()
+        assertTrue("Active reload should overclock mag", engine.uiState.value.isMagOverclocked)
+
+        engine.swapPrimarySecondarySlots()
+        assertFalse("Swapping primary/secondary must clear overclock", engine.uiState.value.isMagOverclocked)
+        assertFalse("Swapping primary/secondary must clear reloading", engine.uiState.value.isReloading)
+
+        engine.setFiring(true)
+        repeat(8) { engine.step(0.05f) }
+        engine.setFiring(false)
+        engine.triggerReload()
+        assertTrue(engine.uiState.value.isReloading)
+        engine.unequipSecondary()
+        assertFalse("Unequipping secondary must clear reloading", engine.uiState.value.isReloading)
+    }
+
+    @Test
+    fun activeReloadMiss_showsFeedbackAndContinuesReload() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        engine.setFiring(true)
+        repeat(8) { engine.step(0.05f) }
+        engine.setFiring(false)
+
+        engine.triggerReload()
+        assertTrue(engine.uiState.value.isReloading)
+        // Immediately press reload outside the 0.42..0.72 sweet spot
+        engine.triggerReload()
+        assertTrue("Missed active reload should keep reloading", engine.uiState.value.isReloading)
+        assertFalse("Missed active reload must not overclock mag", engine.uiState.value.isMagOverclocked)
+        assertEquals("RELOAD SYNC MISSED", engine.uiState.value.lootToast)
+    }
+
+    @Test
+    fun grenadeSpawn_resolvesOutsideSolidWall() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        // Walk north toward containment wall/pillars until blocked or close
+        engine.setMoveInput(0f, -1f)
+        repeat(120) { engine.step(0.05f) }
+        engine.setMoveInput(0f, 0f)
+        engine.triggerThrowGrenade()
+        assertEquals(1, engine.currentRenderFrame.grenades.size)
+        val g = engine.currentRenderFrame.grenades.first()
+        val walls = FacilityMap().activeSolidObstacles(includeBarricades = false)
+        for (w in walls) {
+            val insideX = g.x > w.minX && g.x < w.maxX
+            val insideZ = g.z > w.minZ && g.z < w.maxZ
+            assertFalse("Grenade spawned inside obstacle ${w.tag}", insideX && insideZ)
+        }
+    }
+
+    @Test
+    fun buyAmmoRefillAll_blockedWhenFullAndSyncsOwnedWeapons() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        val startCredits = engine.uiState.value.credits
+
+        // Both weapons start full -> must not charge 240 CR
+        engine.buyAmmoRefillAll()
+        assertEquals(startCredits, engine.uiState.value.credits)
+        assertEquals("AMMO ALREADY FULL", engine.uiState.value.lootToast)
+
+        // Spend ammo, then refill and confirm ownedWeapons stays synced
+        engine.setFiring(true)
+        repeat(8) { engine.step(0.05f) }
+        engine.setFiring(false)
+        val mk18Def = GameCatalog.getWeapon("mk18")
+        assertTrue(engine.uiState.value.primaryWeapon.ammoInMag < mk18Def.magSize)
+
+        engine.buyAmmoRefillAll()
+        assertEquals(startCredits - 240, engine.uiState.value.credits)
+        assertEquals(mk18Def.magSize, engine.uiState.value.primaryWeapon.ammoInMag)
+        val ownedMk18 = engine.uiState.value.ownedWeapons.first { it.defId == "mk18" }
+        assertEquals(mk18Def.magSize, ownedMk18.ammoInMag)
+        assertEquals(mk18Def.maxReserve, ownedMk18.reserveAmmo)
+    }
+
+    @Test
+    fun setMoveInput_ignoresNonZeroWhilePausedButAllowsZeroing() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        val startZ = engine.currentRenderFrame.camZ
+
+        engine.pauseGame()
+        engine.setMoveInput(0f, -1f)
+        engine.resumeGame()
+        repeat(6) { engine.step(0.05f) }
+
+        assertEquals("Paused move input must not drift player after resume", startZ, engine.currentRenderFrame.camZ, 0.001f)
+    }
+
+    @Test
+    fun restartRun_clearsTransientGunplayAndFeedbackState() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        engine.setFiring(true)
+        engine.step(0.05f)
+        assertTrue(engine.currentRenderFrame.muzzleFlash > 0f || engine.currentRenderFrame.recoilKick > 0f)
+
+        engine.restartRun()
+        assertEquals(0f, engine.currentRenderFrame.muzzleFlash, 0.0001f)
+        assertEquals(0f, engine.currentRenderFrame.recoilKick, 0.0001f)
+        assertEquals(0f, engine.uiState.value.damageFlashAlpha, 0.0001f)
+        assertNull(engine.uiState.value.lootToast)
+    }
+
+    @Test
+    fun droneSpawnResolution_clearsSolidWallFootprint() {
+        val walls = FacilityMap().activeSolidObstacles(includeBarricades = false)
+        val wall = walls.first { it.tag == "wall" && it.width > 0.3f }
+        // Attempt spawning a support drone overlapping the center of a solid wall
+        val (rx, rz) = CollisionSystem.resolveCircleXZ(wall.centerX, wall.centerZ, 0.35f, walls)
+        val insideX = rx > wall.minX && rx < wall.maxX
+        val insideZ = rz > wall.minZ && rz < wall.maxZ
+        assertFalse("Resolved drone spawn must sit outside wall ${wall.tag}", insideX && insideZ)
+    }
+
+    @Test
+    fun explosionLineOfSight_blockedBySolidWall() {
+        val wall = com.example.world.Aabb(
+            minX = -0.5f, minZ = -4f,
+            maxX = 0.5f, maxZ = 4f,
+            height = 3.6f,
+            tag = "wall"
+        )
+        assertFalse(
+            "Solid wall must block blast line of sight",
+            CollisionSystem.hasLineOfSight(-1.5f, 0.9f, 0f, 1.5f, 1.0f, 0f, listOf(wall))
+        )
+        assertTrue(
+            "Open corridor must allow blast line of sight",
+            CollisionSystem.hasLineOfSight(-1.5f, 0.9f, 5.5f, 1.5f, 1.0f, 5.5f, listOf(wall))
+        )
+    }
+
+    @Test
+    fun medkitAndReload_respectFullStateGuards() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        val startMeds = engine.uiState.value.medkitCount
+        assertEquals(engine.uiState.value.maxHp, engine.uiState.value.hp)
+
+        engine.triggerUseMedkit()
+        assertEquals("Medkit must not be consumed at full HP without toxic exposure", startMeds, engine.uiState.value.medkitCount)
+
+        engine.triggerReload()
+        assertFalse("Reload must not start when magazine is already full", engine.uiState.value.isReloading)
+    }
+
+    @Test
+    fun loadSavedGame_restoresTotalKillsAndSupplies() {
+        val engine = SimulationEngine(audio = null)
+        val saved = listOf(
+            com.example.data.SavedRunSummary(
+                slotId = 2,
+                wave = 4,
+                credits = 1200,
+                hp = 75,
+                maxHp = 125,
+                primaryWeaponName = "MK-18 CARBINE",
+                timestampLabel = "12/29 21:00",
+                score = 4 * 1000 + 87 * 25 + 1200
+            )
+        )
+        engine.hydratePersistent(engine.uiState.value.settings, engine.uiState.value.careerStats, saved)
+        engine.loadSavedGame(
+            slotId = 2,
+            primaryId = "mk18",
+            secondaryId = "p226",
+            medkits = 4,
+            traps = 3,
+            difficulty = DifficultyLevel.OPERATIVE,
+            kills = 87
+        )
+        val state = engine.uiState.value
+        assertEquals(87, state.totalKills)
+        assertEquals(4, state.wave)
+        assertEquals(1200, state.credits)
+        assertEquals(75, state.hp)
+        assertEquals(125, state.maxHp)
+        assertEquals(1, state.medicalPurchases[com.example.data.MedicalItemType.MAX_HP_UPGRADE])
+        assertEquals(4, state.medkitCount)
+        assertEquals(3, state.trapCount)
+    }
+
+    @Test
+    fun buyOrEquipWeapon_clearsAdsState() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        engine.setAds(true)
+        repeat(10) { engine.step(0.05f) }
+        assertTrue(engine.uiState.value.isAds)
+        assertTrue(engine.uiState.value.adsBlend > 0f)
+
+        engine.buyOrEquipWeapon("p226", toSecondary = false)
+        assertFalse("Equipping a weapon must clear ADS input", engine.uiState.value.isAds)
+        assertEquals(0f, engine.uiState.value.adsBlend, 0.0001f)
+    }
+
+    @Test
+    fun ammoStation_doesNotWasteChargeWhenAmmoFull() {
+        val engine = SimulationEngine(audio = null)
+        val saved = listOf(
+            com.example.data.SavedRunSummary(
+                slotId = 1,
+                wave = 1,
+                credits = 2000,
+                hp = 100,
+                maxHp = 100,
+                primaryWeaponName = "MK-18 CARBINE",
+                timestampLabel = "12/29 21:30",
+                score = 3000
+            )
+        )
+        engine.hydratePersistent(engine.uiState.value.settings, engine.uiState.value.careerStats, saved)
+        engine.loadSavedGame(1, "mk18", "m870", 2, 1, DifficultyLevel.OPERATIVE)
+        engine.buyDefenseItem(com.example.data.DefenseItemType.AMMO_STATION)
+        repeat(3) { engine.step(0.05f) }
+        assertTrue(engine.uiState.value.interactionPrompt?.contains("4 LEFT") == true)
+
+        engine.triggerInteract()
+        repeat(3) { engine.step(0.05f) }
+        assertEquals("AMMO ALREADY FULL", engine.uiState.value.lootToast)
+        assertTrue("Resupply charge must not be wasted at full ammo", engine.uiState.value.interactionPrompt?.contains("4 LEFT") == true)
+    }
+
+    @Test
+    fun firstShot_firesBeforeRecoilKickIsAdded() {
+        val engine = SimulationEngine(audio = null)
+        engine.startNewGame()
+        // Equip high-recoil AX-50 via save checkpoint with full ADS so spread is tiny (0.0014 rad)
+        val saved = listOf(
+            com.example.data.SavedRunSummary(
+                slotId = 1,
+                wave = 3,
+                credits = 5000,
+                hp = 100,
+                maxHp = 100,
+                primaryWeaponName = "AX-50 ANTI-MATERIEL",
+                timestampLabel = "12/29 21:30",
+                score = 8000
+            )
+        )
+        engine.hydratePersistent(engine.uiState.value.settings, engine.uiState.value.careerStats, saved)
+        engine.loadSavedGame(1, "ax50", "p226", 2, 1, DifficultyLevel.OPERATIVE)
+        engine.setAds(true)
+        repeat(15) { engine.step(0.05f) }
+        engine.setFiring(true)
+        engine.step(0.02f)
+        engine.setFiring(false)
+
+        val tracer = engine.currentRenderFrame.tracers.firstOrNull()
+        assertNotNull("Firing AX-50 should emit a tracer", tracer)
+        // Before fix, ax50 jumped +0.055 rad (~3.15 deg) upward before computing ray -> y2 > 1.9 at 10m;
+        // after fix, eye height is 1.55m with pitch=0 so y2 stays right near 1.55m.
+        val distXZ = kotlin.math.hypot((tracer!!.x2 - tracer.x1).toDouble(), (tracer.z2 - tracer.z1).toDouble()).toFloat()
+        val slopeY = (tracer.y2 - 1.55f) / distXZ.coerceAtLeast(0.1f)
+        assertTrue("First shot vertical slope ($slopeY) must match reticle pitch (0) rather than pre-applied recoil (0.055)", kotlin.math.abs(slopeY) < 0.02f)
+    }
+
+    @Test
+    fun forwardPlacement_againstLockedDoorStaysOnPlayerSide() {
+        val engine = SimulationEngine(audio = null)
+        val saved = listOf(
+            com.example.data.SavedRunSummary(
+                slotId = 1,
+                wave = 1,
+                credits = 4000,
+                hp = 100,
+                maxHp = 100,
+                primaryWeaponName = "MK-18 CARBINE",
+                timestampLabel = "12/29 21:45",
+                score = 5000
+            )
+        )
+        engine.hydratePersistent(engine.uiState.value.settings, engine.uiState.value.careerStats, saved)
+        engine.loadSavedGame(1, "mk18", "m870", 2, 2, DifficultyLevel.OPERATIVE)
+
+        // Walk straight north (yaw = 0) up against the locked Containment Lab blast door (z = -7.65)
+        engine.setMoveInput(0f, -1f)
+        repeat(80) { engine.step(0.05f) }
+        engine.setMoveInput(0f, 0f)
+        assertTrue("Player must remain south of locked blast door", engine.currentRenderFrame.camZ > -7.65f)
+
+        engine.buyDefenseItem(com.example.data.DefenseItemType.AUTOMATED_TURRET)
+        engine.triggerDeployTrap()
+        engine.step(0.05f)
+
+        val turret = engine.currentRenderFrame.defenses.firstOrNull { it.kind == 0 }
+        assertNotNull("Turret should be deployed", turret)
+        assertTrue("Turret must stay on player's side of locked door (got z=${turret!!.z})", turret.z > -7.65f)
+
+        val trap = engine.currentRenderFrame.hazards.firstOrNull { it.kind == 3 }
+        assertNotNull("Electric trap should be deployed", trap)
+        assertTrue("Electric trap must stay on player's side of locked door (got z=${trap!!.z})", trap.z > -7.65f)
+    }
+
+    @Test
+    fun allBarricadesFull_updatesAfterFortifyingEveryBarrier() {
+        val engine = SimulationEngine(audio = null)
+        val saved = listOf(
+            com.example.data.SavedRunSummary(
+                slotId = 1,
+                wave = 1,
+                credits = 2000,
+                hp = 100,
+                maxHp = 100,
+                primaryWeaponName = "MK-18 CARBINE",
+                timestampLabel = "12/29 21:45",
+                score = 3000
+            )
+        )
+        engine.hydratePersistent(engine.uiState.value.settings, engine.uiState.value.careerStats, saved)
+        engine.loadSavedGame(1, "mk18", "m870", 2, 1, DifficultyLevel.OPERATIVE)
+
+        assertFalse("Fresh run should have repairable/buildable barricades", engine.uiState.value.allBarricadesFull)
+        repeat(3) { engine.buyDefenseItem(com.example.data.DefenseItemType.REINFORCED_BARRICADE) }
+        assertTrue("allBarricadesFull must be true once all 3 barricades reach max HP", engine.uiState.value.allBarricadesFull)
+    }
 }

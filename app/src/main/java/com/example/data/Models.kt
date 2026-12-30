@@ -244,6 +244,12 @@ enum class DefenseItemType(
         "FIELD CRATE",
         "Field crate providing 4 full reserve refills mid-wave when interacted with.",
         950
+    ),
+    CRYO_EMP_CHARGE(
+        "CRYO-EMP CHARGE",
+        "QUICK-SLOT [G]",
+        "Throwable arc charge that bounces off walls, blasts hostiles, and stuns swarms.",
+        260
     )
 }
 
@@ -465,10 +471,19 @@ data class GameUiSnapshot(
     val survivalTimeSec: Int = 0,
     val medkitCount: Int = 2,
     val trapCount: Int = 1,
+    val grenadeCount: Int = 2,
+    val dashReady: Boolean = true,
+    val dashCooldownFraction: Float = 1f,
+    val isDashing: Boolean = false,
+    val meleeReady: Boolean = true,
+    val meleeCooldownFraction: Float = 1f,
+    val overchargeTimeRemaining: Float = 0f,
     val activeTurrets: Int = 0,
     val maxTurrets: Int = 2,
+    val turretAmmoSummary: String? = null,
     val droneActive: Boolean = false,
     val barricadeCount: Int = 0,
+    val allBarricadesFull: Boolean = false,
     val ammoStationCount: Int = 0,
     val activeSlotIndex: Int = 0,
     val primaryWeapon: WeaponState = WeaponState("mk18", 1, 30, 150),
@@ -480,6 +495,9 @@ data class GameUiSnapshot(
     val reloadUpgradeLevel: Int = 1,
     val isReloading: Boolean = false,
     val reloadProgress: Float = 0f,
+    val activeReloadAttempted: Boolean = false,
+    val isMagOverclocked: Boolean = false,
+    val isSprinting: Boolean = false,
     val isAds: Boolean = false,
     val adsBlend: Float = 0f,
     val hitMarkerAlpha: Float = 0f,
@@ -520,7 +538,9 @@ data class GameUiSnapshot(
     val minimapObjectives: List<MinimapObjective> = emptyList(),
     val minimapResupply: List<Triple<Float, Float, Boolean>> = emptyList(),
     val minimapHazards: List<Triple<Float, Float, Float>> = emptyList(),
-    val minimapBarrels: List<Pair<Float, Float>> = emptyList()
+    val minimapBarrels: List<Pair<Float, Float>> = emptyList(),
+    val minimapTurrets: List<Triple<Float, Float, Boolean>> = emptyList(),
+    val viewportAspect: Float = 16f / 9f
 )
 
 data class MinimapRect(val minX: Float, val minZ: Float, val maxX: Float, val maxZ: Float, val isCrate: Boolean = false)

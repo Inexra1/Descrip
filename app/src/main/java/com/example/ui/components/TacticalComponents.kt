@@ -142,7 +142,8 @@ fun TacticalButton(
                 style = MaterialTheme.typography.labelLarge,
                 color = fg,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             if (badge != null) {
                 Spacer(modifier = Modifier.width(2.dp))
