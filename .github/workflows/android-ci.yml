@@ -70,8 +70,13 @@ jobs:
                   for kind in ("failure", "error"):
                       for fail in tc.iter(kind):
                           msg = (fail.get("message") or "test failed").replace("\n", " ")
-                          msg = msg.replace("%", "%25")[:400]
-                          print(f"::error::{tc.get('classname')} > {tc.get('name')}: {msg}")
+                          msg = msg.replace("%", "%25")[:300]
+                          loc = ""
+                          for trace_line in (fail.text or "").splitlines():
+                              if "ZombieSiegeCoreTest.kt:" in trace_line:
+                                  loc = trace_line.strip().replace("%", "%25")
+                                  break
+                          print(f"::error::{tc.get('classname')} > {tc.get('name')}: {msg} [{loc}]")
           PYEOF
 
       - name: Assemble debug APK
