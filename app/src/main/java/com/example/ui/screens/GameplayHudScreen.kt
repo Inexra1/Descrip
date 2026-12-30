@@ -6,9 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -1101,26 +1098,11 @@ fun GameplayHudScreen(
                                         awaitPointerEventScope {
                                             var trackedPointerId: PointerId? = null
                                             var prevPos: Offset? = null
+                                            try {
                                             while (true) {
-                                                val event = try {
-                                                    // Initial pass: claim the pointer before the full-screen look pad's
-                                                    // Main-pass drag detector can arbitrate or cancel it mid-hold.
-                                                    awaitPointerEvent(PointerEventPass.Initial)
-                                                } catch (e: CancellationException) {
-                                                    // Pointer stream cancelled (Compose's PointerCancelException
-                                                    // is internal; CancellationException is its public supertype).
-                                                    // If THIS scope is being cancelled (node leaving composition),
-                                                    // propagate; otherwise reset tracking and keep listening
-                                                    // instead of dying silently with a stale pressed state.
-                                                    if (!currentCoroutineContext().isActive) throw e
-                                                    trackedPointerId = null
-                                                    prevPos = null
-                                                    if (firePressed) {
-                                                        firePressed = false
-                                                        onFireChanged(false)
-                                                    }
-                                                    continue
-                                                }
+                                                // Initial pass: claim the pointer before the full-screen look pad's
+                                                // Main-pass drag detector can arbitrate or cancel it mid-hold.
+                                                val event = awaitPointerEvent(PointerEventPass.Initial)
                                                 val trackedChange = if (trackedPointerId != null) {
                                                     event.changes.firstOrNull { it.id == trackedPointerId }
                                                 } else {
@@ -1159,6 +1141,15 @@ fun GameplayHudScreen(
                                                         firePressed = false
                                                         onFireChanged(false)
                                                     }
+                                                }
+                                            }
+                                            } finally {
+                                                // Pointer stream cancelled or handler leaving composition:
+                                                // never leave the gun stuck firing. (pointerInput relaunches
+                                                // this block on the next press.)
+                                                if (firePressed) {
+                                                    firePressed = false
+                                                    onFireChanged(false)
                                                 }
                                             }
                                         }
