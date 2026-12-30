@@ -1058,8 +1058,9 @@ class ZombieSiegeCoreTest {
         val engine = SimulationEngine(audio = null)
         engine.hapticFeedback = { calls.add(it) }
         engine.startNewGame()
-        engine.step(0.05f)
-        engine.step(0.05f)
+        engine.setFiring(true)
+        repeat(20) { engine.step(0.05f) } // ~1s of sustained fire
+        engine.setFiring(false)
         // Default hapticsEnabled=true: fire -> rate-limited HAPTIC_FIRE callback, no crash headless
         assertTrue("expected haptic callback(s) on fire", calls.isNotEmpty())
         assertTrue("fire haptic kind", calls.all { it == SimulationEngine.HAPTIC_FIRE })
@@ -1067,7 +1068,9 @@ class ZombieSiegeCoreTest {
         // Disabled setting silences the callback entirely
         engine.updateSettings(engine.uiState.value.settings.copy(hapticsEnabled = false))
         calls.clear()
-        engine.step(0.05f)
+        engine.setFiring(true)
+        repeat(10) { engine.step(0.05f) }
+        engine.setFiring(false)
         assertTrue("haptics disabled must emit nothing", calls.isEmpty())
     }
 }

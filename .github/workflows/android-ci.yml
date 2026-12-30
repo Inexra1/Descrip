@@ -53,6 +53,27 @@ jobs:
           grep -E '^e: |FAILED' "$RUNNER_TEMP/testDebugUnitTest.log" | head -n 50 | while IFS= read -r line; do echo "::error::$line"; done
           exit "$status"
 
+      # Turn JUnit failure messages into annotations so failing assertions are
+      # visible on the run summary without downloading the report artifacts.
+      - name: Surface unit test failures
+        if: always()
+        run: |
+          python3 - <<'PYEOF'
+          import glob
+          import xml.etree.ElementTree as ET
+          for path in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception:
+                  continue
+              for tc in root.iter("testcase"):
+                  for kind in ("failure", "error"):
+                      for fail in tc.iter(kind):
+                          msg = (fail.get("message") or "test failed").replace("\n", " ")
+                          msg = msg.replace("%", "%25")[:400]
+                          print(f"::error::{tc.get('classname')} > {tc.get('name')}: {msg}")
+          PYEOF
+
       - name: Assemble debug APK
         run: |
           set +e
