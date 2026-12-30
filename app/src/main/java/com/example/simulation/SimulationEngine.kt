@@ -8,6 +8,7 @@ import com.example.data.BossDefeatBanner
 import com.example.data.BossIntroBanner
 import com.example.data.BossType
 import com.example.data.CareerStats
+import com.example.data.CheckpointSnapshot
 import com.example.data.DamageIndicatorUi
 import com.example.data.DefenseItemType
 import com.example.data.DifficultyLevel
@@ -173,6 +174,7 @@ class SimulationEngine(
     private var headshotsRun = 0
     private var barrelKillsRun = 0
     private var isExtractionAmbush = false
+    private var pendingExtractionAmbush = false
     private var heartbeatTimer = 0.8f
     private var lowHpPulse = 0f
     private var nextKillFeedId = 1
@@ -318,6 +320,10 @@ class SimulationEngine(
     private val floatingDamages = mutableListOf<FloatingDamageFx>()
     private var nextDamageId = 1
     @Volatile private var viewportAspect = 16f / 9f
+
+    // Fixed-timestep accumulator (see step()/stepFixed()): frame deltas are consumed
+    // in identical FIXED_DT substeps regardless of display refresh rate.
+    private var accumulator = 0f
     private val projM = FloatArray(16)
     private val viewM = FloatArray(16)
     private val vpM = FloatArray(16)
@@ -328,6 +334,21 @@ class SimulationEngine(
         viewportAspect = aspect.coerceIn(0.5f, 4.0f)
     }
 
+    companion object {
+        // Haptic feedback kinds passed to hapticFeedback (see emitHaptic)
+        const val HAPTIC_FIRE = 0
+        const val HAPTIC_DAMAGE = 1
+        const val HAPTIC_IMPACT = 2
+        const val HAPTIC_BOSS = 3
+
+        /** Fixed simulation quantum: every gameplay update runs in identical 1/60s steps. */
+        const val FIXED_DT = 1f / 60f
+        /** Largest frame delta fed into the accumulator per rendered frame (hitch guard). */
+        const val MAX_FRAME_DT = 0.1f
+        /** Spiral-of-death guard: at most this many fixed substeps per rendered frame. */
+        const val MAX_SUBSTEPS = 5
+    }
+
     // Published immutable flows
     private val _uiState = MutableStateFlow(GameUiSnapshot())
     val uiState: StateFlow<GameUiSnapshot> = _uiState.asStateFlow()
@@ -336,7 +357,15 @@ class SimulationEngine(
         private set
 
     var onRunFinished: ((GameOverStats, Int, DifficultyLevel) -> Unit)? = null
-    var onSaveRequested: ((Int, Int, Int, Int, Int, String, String?, Int, Int, Int, DifficultyLevel) -> Unit)? = null
+    var onSaveRequested: ((Int, CheckpointSnapshot) -> Unit)? = null
+
+    /**
+     * Optional device haptics sink (kind = HAPTIC_*), owned by MainActivity.
+     * Null in headless unit tests; emitHaptic is then a no-op. Also gated by
+     * settings.hapticsEnabled and rate-limited on the simulation clock.
+     */
+    var hapticFeedback: ((Int) -> Unit)? = null
+    private var lastHapticSimTime = -1f
 
     init {
         resetRunData(initialCredits = 450, startWave = 1)
@@ -396,7 +425,26 @@ class SimulationEngine(
         medkits: Int,
         traps: Int,
         difficulty: DifficultyLevel,
-        kills: Int = 0
+        kills: Int = 0,
+        // Schema v2 progress (all defaulted: legacy v1 saves load with fresh wing/loadout state)
+        grenades: Int = 2,
+        primaryLevel: Int = 1,
+        primaryAmmoInMag: Int = -1,
+        primaryReserveAmmo: Int = -1,
+        secondaryLevel: Int = 1,
+        secondaryAmmoInMag: Int = -1,
+        secondaryReserveAmmo: Int = -1,
+        ownedWeaponsSaved: List<WeaponState> = emptyList(),
+        openDoorIds: Set<String> = emptySet(),
+        completedObjectiveIds: Set<String> = emptySet(),
+        barricadeHp: Map<String, Float> = emptyMap(),
+        damageUpgradeLevelSaved: Int = 1,
+        reloadUpgradeLevelSaved: Int = 1,
+        medicalPurchasesSaved: Map<MedicalItemType, Int> = emptyMap(),
+        shieldSaved: Int = 0,
+        activeSlotIndexSaved: Int = 0,
+        pendingAmbushSaved: Boolean = false,
+        ambushActiveSaved: Boolean = false
     ) {
         synchronized(lock) {
             val save = savedRuns.firstOrNull { it.slotId == slotId } ?: return
@@ -408,38 +456,133 @@ class SimulationEngine(
             totalKills = kills.coerceAtLeast(0)
             maxHp = save.maxHp.toFloat().coerceAtLeast(100f)
             hp = save.hp.toFloat().coerceIn(25f, maxHp)
-            val inferredHpUpgrades = ((maxHp - 100f) / 25f).toInt().coerceIn(0, MedicalItemType.MAX_HP_UPGRADE.maxPurchases)
-            if (inferredHpUpgrades > 0) {
-                medicalPurchases[MedicalItemType.MAX_HP_UPGRADE] = inferredHpUpgrades
+            if (medicalPurchasesSaved.isNotEmpty()) {
+                medicalPurchasesSaved.forEach { (type, count) ->
+                    val clamped = count.coerceIn(0, type.maxPurchases)
+                    if (clamped > 0) medicalPurchases[type] = clamped
+                }
+                regenTier = medicalPurchases[MedicalItemType.REGEN_BOOSTER] ?: 0
+            } else {
+                // Legacy v1 fallback: infer only the max-HP upgrades from saved maxHp
+                val inferredHpUpgrades = ((maxHp - 100f) / 25f).toInt().coerceIn(0, MedicalItemType.MAX_HP_UPGRADE.maxPurchases)
+                if (inferredHpUpgrades > 0) {
+                    medicalPurchases[MedicalItemType.MAX_HP_UPGRADE] = inferredHpUpgrades
+                }
             }
+            shield = shieldSaved.toFloat().coerceIn(0f, maxShield)
+            damageUpgradeLevel = damageUpgradeLevelSaved.coerceIn(1, 5)
+            reloadUpgradeLevel = reloadUpgradeLevelSaved.coerceIn(1, 4)
+
+            fun restoredState(defId: String, level: Int, ammoInMag: Int, reserveAmmo: Int): WeaponState {
+                val def = GameCatalog.getWeapon(defId)
+                return WeaponState(
+                    defId = def.id,
+                    level = level.coerceIn(1, 5),
+                    ammoInMag = (if (ammoInMag < 0) def.magSize else ammoInMag).coerceIn(0, def.magSize),
+                    reserveAmmo = (if (reserveAmmo < 0) def.maxReserve else reserveAmmo).coerceIn(0, def.maxReserve)
+                )
+            }
+
             val pDef = GameCatalog.getWeapon(primaryId)
-            val pState = WeaponState(pDef.id, 1, pDef.magSize, pDef.maxReserve)
-            primaryWeapon = pState
-            if (ownedWeapons.none { it.defId == pState.defId }) {
-                ownedWeapons.add(pState)
-            }
+            val pState = restoredState(pDef.id, primaryLevel, primaryAmmoInMag, primaryReserveAmmo)
             val sState = secondaryId
                 ?.takeIf { it.isNotBlank() && it != pDef.id }
-                ?.let {
-                    val sd = GameCatalog.getWeapon(it)
-                    WeaponState(sd.id, 1, sd.magSize, sd.maxReserve)
+                ?.let { restoredState(it, secondaryLevel, secondaryAmmoInMag, secondaryReserveAmmo) }
+
+            if (ownedWeaponsSaved.isNotEmpty()) {
+                // Restore the full arsenal (levels + ammo) exactly as saved, de-duplicated by id
+                ownedWeapons.clear()
+                ownedWeaponsSaved.forEach { savedState ->
+                    if (GameCatalog.weaponById.containsKey(savedState.defId) &&
+                        ownedWeapons.none { it.defId == savedState.defId }
+                    ) {
+                        ownedWeapons.add(
+                            restoredState(savedState.defId, savedState.level, savedState.ammoInMag, savedState.reserveAmmo)
+                        )
+                    }
                 }
-            secondaryWeapon = sState
-            if (sState != null && ownedWeapons.none { it.defId == sState.defId }) {
-                ownedWeapons.add(sState)
+                if (ownedWeapons.none { it.defId == pState.defId }) ownedWeapons.add(pState)
+                if (sState != null && ownedWeapons.none { it.defId == sState.defId }) ownedWeapons.add(sState)
+                primaryWeapon = ownedWeapons.first { it.defId == pState.defId }
+                secondaryWeapon = sState?.let { ss -> ownedWeapons.first { it.defId == ss.defId } }
+            } else {
+                primaryWeapon = pState
+                if (ownedWeapons.none { it.defId == pState.defId }) {
+                    ownedWeapons.add(pState)
+                } else {
+                    val idx = ownedWeapons.indexOfFirst { it.defId == pState.defId }
+                    ownedWeapons[idx] = pState
+                }
+                secondaryWeapon = sState
+                if (sState != null && ownedWeapons.none { it.defId == sState.defId }) {
+                    ownedWeapons.add(sState)
+                }
             }
+            activeSlotIndex = if (secondaryWeapon != null && activeSlotIndexSaved == 1) 1 else 0
             medkitCount = medkits.coerceAtLeast(0)
             trapCount = traps.coerceAtLeast(0)
+            grenadeCount = grenades.coerceAtLeast(0)
+
+            // Restore wing progress wiped by resetRunData()/map.reset() above
+            for (d in map.doors) {
+                if (d.id in openDoorIds) d.isOpen = true
+            }
+            for (o in map.objectives) {
+                if (o.id in completedObjectiveIds) {
+                    o.completed = true
+                    o.progress = 1f
+                }
+            }
+            if ("obj_relay_a" in completedObjectiveIds) {
+                map.doors.firstOrNull { it.id == "door_lab" }?.isOpen = true
+            }
+            for (b in map.barricades) {
+                barricadeHp[b.id]?.let { b.hp = it.coerceIn(0f, b.maxHp) }
+            }
+
             hasActiveRun = true
             screen = AppScreen.GAMEPLAY
             isPaused = false
             audio?.isPaused = false
             startWave(save.wave, forceHorde = false)
+            // Ambush continuity: re-arm a deferred ambush, or respawn the ambush Overlord directly
+            if (ambushActiveSaved) {
+                triggerExtractionAmbush()
+            } else if (pendingAmbushSaved && GameCatalog.bossForWave(save.wave) != null) {
+                pendingExtractionAmbush = true
+            }
             showAlert("SLOT %02d LOADED // WAVE %02d".format(slotId, save.wave))
             emitSnapshot()
             rebuildRenderFrame()
         }
     }
+
+    /** Builds the full v2 checkpoint payload for [saveWave] from live engine state. */
+    private fun buildCheckpointSnapshot(saveWave: Int): CheckpointSnapshot =
+        CheckpointSnapshot(
+            wave = saveWave,
+            credits = credits,
+            hp = hp.toInt().coerceAtLeast(1),
+            maxHp = maxHp.toInt().coerceAtLeast(1),
+            primaryWeapon = primaryWeapon,
+            secondaryWeapon = secondaryWeapon,
+            medkits = medkitCount,
+            traps = trapCount,
+            kills = totalKills,
+            difficulty = settings.difficulty,
+            grenades = grenadeCount,
+            shield = shield.toInt().coerceAtLeast(0),
+            activeSlotIndex = activeSlotIndex,
+            ownedWeapons = ownedWeapons.toList(),
+            damageUpgradeLevel = damageUpgradeLevel,
+            reloadUpgradeLevel = reloadUpgradeLevel,
+            medicalPurchases = medicalPurchases.toMap(),
+            openDoorIds = map.doors.filter { it.isOpen }.map { it.id }.toSet(),
+            completedObjectiveIds = map.objectives.filter { it.completed }.map { it.id }.toSet(),
+            barricadeHp = map.barricades.associate { it.id to it.hp },
+            pendingExtractionAmbush = pendingExtractionAmbush,
+            extractionAmbushActive = isExtractionAmbush
+        )
 
     fun navigateTo(target: AppScreen) {
         synchronized(lock) {
@@ -529,20 +672,27 @@ class SimulationEngine(
 
     fun saveCheckpointNow(slotId: Int = 1) {
         synchronized(lock) {
-            // A checkpoint resumes at the start of a wave, not in the middle of combat.
-            // Reject mid-wave snapshots rather than silently losing enemies/objectives.
-            if (screen != AppScreen.WAVE_TRANSITION) {
-                showToast("CHECKPOINT AVAILABLE BETWEEN WAVES")
-                emitSnapshot()
-                return
+            // A checkpoint resumes at the START of a wave, not mid-combat: live enemies,
+            // boss HP and player position are never persisted. Wing/loadout progress is.
+            // Pause menu saves the CURRENT wave; wave-transition saves the NEXT wave,
+            // matching the auto-checkpoint written by checkWaveCompletion().
+            val saveWave = when {
+                !hasActiveRun -> {
+                    showToast("NO ACTIVE RUN TO SAVE")
+                    emitSnapshot()
+                    return
+                }
+                screen == AppScreen.PAUSE_MENU -> wave
+                screen == AppScreen.WAVE_TRANSITION -> wave + 1
+                else -> {
+                    showToast("CHECKPOINT AVAILABLE WHEN PAUSED OR BETWEEN WAVES")
+                    emitSnapshot()
+                    return
+                }
             }
             val safeSlot = slotId.coerceIn(1, 3)
-            onSaveRequested?.invoke(
-                safeSlot, wave, credits, hp.toInt(), maxHp.toInt(),
-                primaryWeapon.defId, secondaryWeapon?.defId,
-                medkitCount, trapCount, totalKills, settings.difficulty
-            )
-            showToast("SLOT %02d SAVED // WAVE %02d".format(safeSlot, wave))
+            onSaveRequested?.invoke(safeSlot, buildCheckpointSnapshot(saveWave))
+            showToast("SLOT %02d SAVED // WAVE %02d".format(safeSlot, saveWave))
             emitSnapshot()
         }
     }
@@ -789,7 +939,10 @@ class SimulationEngine(
                 spawnFloatingDamage(boss.x, boss.type.height * 0.65f, boss.z, 35, isCrit = false, isSupport = true, label = "SHOVE")
                 if (boss.hp <= 0f) handleBossDefeated(boss)
             }
-            if (hitAny) hitMarkerAlpha = 0.9f
+            if (hitAny) {
+                hitMarkerAlpha = 0.9f
+                emitHaptic(HAPTIC_IMPACT)
+            }
             rebuildRenderFrame()
             emitSnapshot()
         }
@@ -841,7 +994,7 @@ class SimulationEngine(
             if (isPaused || screen != AppScreen.GAMEPLAY) return
             if (trapCount <= 0) return
             trapCount--
-            val (rx, rz) = resolveForwardPlacement(2.2f, 0.6f, includeBarricades = true)
+            val (rx, rz) = resolveForwardPlacement(2.2f, 0.6f, includeBarricades = false)
             hazards.add(HazardZone(rx, rz, 2.3f, kind = 3, timer = 22f, maxTimer = 22f))
             audio?.playDoorOpen()
             showToast("ELECTRIC TRAP DEPLOYED")
@@ -941,9 +1094,16 @@ class SimulationEngine(
                         map.doors.firstOrNull { it.id == "door_lab" }?.isOpen = true
                     }
                     audio?.playPickup()
-                    if (map.objectives.all { it.completed } && !isExtractionAmbush) {
-                        triggerExtractionAmbush()
-                    } else {
+                    if (map.objectives.all { it.completed } && !isExtractionAmbush && !pendingExtractionAmbush) {
+                        val bossNow = activeBoss
+                        if (bossNow != null) {
+                            // Defer: defeating the active boss first (bounty intact), then ambush fires
+                            pendingExtractionAmbush = true
+                            showAlert("OBJECTIVE COMPLETE: ${obj.label} (+${obj.rewardCredits} CR) // EXTRACTION AMBUSH ARMED — DEFEAT ${bossNow.type.displayName}")
+                        } else {
+                            triggerExtractionAmbush()
+                        }
+                    } else if (!pendingExtractionAmbush) {
                         showAlert("OBJECTIVE COMPLETE: ${obj.label} (+${obj.rewardCredits} CR)")
                     }
                 }
@@ -953,8 +1113,8 @@ class SimulationEngine(
                     if (credits >= cost) {
                         credits -= cost
                         b.hp = b.maxHp
-                        // Push player cleanly outside barricade footprint so they never trap themselves
-                        val (rx, rz) = CollisionSystem.resolveCircleXZ(px, pz, 0.45f, map.activeSolidObstacles(includeBarricades = true))
+                        // Barricades are enemy-only colliders: fortifying can never seal the player in
+                        val (rx, rz) = CollisionSystem.resolveCircleXZ(px, pz, 0.45f, map.activeSolidObstacles(includeBarricades = false))
                         px = rx
                         pz = rz
                         audio?.playDoorOpen()
@@ -1227,7 +1387,7 @@ class SimulationEngine(
                         return
                     }
                     credits -= item.price
-                    val (rx, rz) = resolveForwardPlacement(2.0f, 0.5f, includeBarricades = true)
+                    val (rx, rz) = resolveForwardPlacement(2.0f, 0.5f, includeBarricades = false)
                     defenses.add(DefenseUnit(rx, rz, yaw, kind = 0, ammo = 240))
                     showToast("AUTOMATED TURRET DEPLOYED")
                 }
@@ -1245,7 +1405,7 @@ class SimulationEngine(
                     }
                     credits -= item.price
                     target.hp = target.maxHp
-                    val (rx, rz) = CollisionSystem.resolveCircleXZ(px, pz, 0.45f, map.activeSolidObstacles(includeBarricades = true))
+                    val (rx, rz) = CollisionSystem.resolveCircleXZ(px, pz, 0.45f, map.activeSolidObstacles(includeBarricades = false))
                     px = rx
                     pz = rz
                     showToast("${target.label} FORTIFIED")
@@ -1273,7 +1433,7 @@ class SimulationEngine(
                 }
                 DefenseItemType.AMMO_STATION -> {
                     credits -= item.price
-                    val (rx, rz) = resolveForwardPlacement(1.8f, 0.5f, includeBarricades = true)
+                    val (rx, rz) = resolveForwardPlacement(1.8f, 0.5f, includeBarricades = false)
                     defenses.add(DefenseUnit(rx, rz, yaw, kind = 2, usesLeft = 4))
                     showToast("AMMO STATION DEPLOYED")
                 }
@@ -1298,20 +1458,51 @@ class SimulationEngine(
         }
     }
 
-    // --- Core Fixed-Timestep Simulation Step ---
+    // --- Core Fixed-Timestep Simulation ---
     /**
-     * Advances the simulation strictly by dtSec.
-     * When paused or outside active gameplay, ZERO timers, positions, AI, or FX advance.
+     * Feeds a variable rendered-frame delta into the fixed-step accumulator.
+     * Gameplay always advances in identical [FIXED_DT] substeps (max [MAX_SUBSTEPS]
+     * per frame, frame delta clamped to [MAX_FRAME_DT] so hitches drop backlog
+     * instead of spiralling), making movement/recoil/telegraph timing identical
+     * on 30 / 60 / 120 Hz displays.
+     * When paused or outside active gameplay, ZERO time is accumulated and ZERO
+     * timers, positions, AI, or FX advance.
      */
     fun step(rawDtSec: Float) {
         synchronized(lock) {
+            // HARD PAUSE FREEZE GATE (also discards backlog so resume never bursts)
+            if (isPaused || screen != AppScreen.GAMEPLAY || !hasActiveRun) {
+                accumulator = 0f
+                return
+            }
+
+            val frameDt = rawDtSec.coerceIn(0f, MAX_FRAME_DT)
+            if (frameDt <= 0f || frameDt.isNaN()) return
+            accumulator += frameDt
+
+            var substeps = 0
+            while (accumulator >= FIXED_DT && substeps < MAX_SUBSTEPS) {
+                accumulator -= FIXED_DT
+                stepFixed(FIXED_DT)
+                substeps++
+                if (!hasActiveRun || screen != AppScreen.GAMEPLAY || isPaused) {
+                    accumulator = 0f
+                    return
+                }
+            }
+            if (substeps >= MAX_SUBSTEPS && accumulator >= FIXED_DT) {
+                accumulator = 0f // Drop un-simulated backlog instead of spiralling
+            }
+        }
+    }
+
+    /** One fixed [FIXED_DT] quantum of gameplay. Caller must hold [lock] (via [step]). */
+    private fun stepFixed(dt: Float) {
+        run {
             // HARD PAUSE FREEZE GATE
             if (isPaused || screen != AppScreen.GAMEPLAY || !hasActiveRun) {
                 return
             }
-
-            val dt = rawDtSec.coerceIn(0f, 0.05f)
-            if (dt <= 0f) return
 
             simTime += dt
             survivalTimeSec += dt
@@ -1484,7 +1675,8 @@ class SimulationEngine(
         val rightX = cos(yaw)
         val rightZ = sin(yaw)
 
-        val obstacles = map.activeSolidObstacles(includeBarricades = true)
+        // Barricades block enemies only; the player always passes through them
+        val obstacles = map.activeSolidObstacles(includeBarricades = false)
         if (dashTimer > 0f) {
             dashTimer = (dashTimer - dt).coerceAtLeast(0f)
             val dashSpeed = 13.5f
@@ -1560,6 +1752,7 @@ class SimulationEngine(
             val isArc = def.id == "xr9"
             val isHeavy = def.id == "ax50" || def.id == "m870"
             audio?.playShot(heavy = isHeavy, arc = isArc, weaponId = def.id)
+            emitHaptic(HAPTIC_FIRE)
 
             // Forward unit ray matches rendered camera aimPitch BEFORE this shot's recoil kicks upward
             val aimPitch = (pitch + recoilPitchOffset).coerceIn(-0.68f, 0.64f)
@@ -1867,6 +2060,7 @@ class SimulationEngine(
             screenShake = 0.45f
             audio?.musicState = 3
             audio?.playBossRoar()
+            emitHaptic(HAPTIC_BOSS)
             showAlert("APEX DETECTED: ${bossType.displayName} // REGULAR INFECTED DESPAWNED")
             return
         }
@@ -2150,6 +2344,7 @@ class SimulationEngine(
             }
             boss.abilityTimer = (4.8f - boss.phase * 0.6f).coerceAtLeast(2.6f)
             audio?.playTelegraphCue(boss.pendingAbility)
+            emitHaptic(HAPTIC_BOSS)
         }
     }
 
@@ -2174,7 +2369,7 @@ class SimulationEngine(
                         px + (dx / d) * 1.4f,
                         pz + (dz / d) * 1.4f,
                         0.42f,
-                        map.activeSolidObstacles()
+                        map.activeSolidObstacles(includeBarricades = false)
                     )
                     px = rx
                     pz = rz
@@ -2311,6 +2506,7 @@ class SimulationEngine(
         hazards.add(HazardZone(gx, gz, radius, kind = 4, timer = 0.62f, maxTimer = 0.62f))
         screenShake = maxOf(screenShake, 0.46f)
         audio?.playPlasmaExplosion()
+        emitHaptic(HAPTIC_IMPACT)
         spawnSparks(gx, 0.6f, gz, 0.28f, 0.94f, 1.0f, 16)
 
         val walls = map.activeSolidObstacles(includeBarricades = false)
@@ -2510,6 +2706,7 @@ class SimulationEngine(
     }
 
     private fun triggerExtractionAmbush() {
+        pendingExtractionAmbush = false
         isExtractionAmbush = true
         intermissionTimer = 0f
         enemies.clear()
@@ -2538,6 +2735,7 @@ class SimulationEngine(
         screenShake = 0.62f
         audio?.musicState = 3
         audio?.playBossRoar()
+        emitHaptic(HAPTIC_BOSS)
         showAlert("FINAL OVERLORD AMBUSH // DEFEAT TO EXTRACT")
     }
 
@@ -2602,6 +2800,13 @@ class SimulationEngine(
         if (isExtractionAmbush && boss.type == BossType.THE_OVERLORD) {
             audio?.playVictoryFanfare()
             handleRunEnd(isVictory = true)
+            return
+        }
+
+        // Deferred extraction ambush (3rd objective landed mid-boss-fight): bounty above
+        // is already banked, so launch the Overlord ambush cleanly instead of the banner.
+        if (pendingExtractionAmbush) {
+            triggerExtractionAmbush()
             return
         }
 
@@ -2802,12 +3007,8 @@ class SimulationEngine(
             nextBossName = nextBoss.displayName
         )
 
-        // Auto-checkpoint to Slot 1 between waves
-        onSaveRequested?.invoke(
-            1, wave + 1, credits, hp.toInt(), maxHp.toInt(),
-            primaryWeapon.defId, secondaryWeapon?.defId,
-            medkitCount, trapCount, totalKills, settings.difficulty
-        )
+        // Auto-checkpoint to Slot 1 between waves (next wave, same numbering as manual saves)
+        onSaveRequested?.invoke(1, buildCheckpointSnapshot(wave + 1))
 
         screen = AppScreen.WAVE_TRANSITION
         isPaused = true
@@ -2849,6 +3050,7 @@ class SimulationEngine(
             damageArcs.add(DamageArc(srcX, srcZ, 1f))
         }
         audio?.playPlayerHurt()
+        emitHaptic(HAPTIC_DAMAGE)
     }
 
     private fun handleGameOver() = handleRunEnd(isVictory = false)
@@ -2988,6 +3190,8 @@ class SimulationEngine(
         headshotsRun = 0
         barrelKillsRun = 0
         isExtractionAmbush = false
+        pendingExtractionAmbush = false
+        accumulator = 0f
         isHordeEvent = false
         hordeTimeRemaining = 0f
         intermissionTimer = 0f
@@ -3045,6 +3249,15 @@ class SimulationEngine(
         if (activeSlotIndex == 0) primaryWeapon = state else secondaryWeapon = state
         val idx = ownedWeapons.indexOfFirst { it.defId == state.defId }
         if (idx >= 0) ownedWeapons[idx] = state
+    }
+
+    private fun emitHaptic(kind: Int) {
+        if (!settings.hapticsEnabled) return
+        val callback = hapticFeedback ?: return
+        val minGap = if (kind == HAPTIC_FIRE) 0.05f else 0.12f
+        if (simTime - lastHapticSimTime < minGap) return
+        lastHapticSimTime = simTime
+        runCatching { callback(kind) }
     }
 
     private fun showToast(msg: String) {
@@ -3383,23 +3596,17 @@ class SimulationEngine(
 
     private fun projectFloatingDamages(): List<FloatingDamageUi> {
         if (floatingDamages.isEmpty()) return emptyList()
-        val activeWeap = activeWeaponState() ?: primaryWeapon
-        val adsZoomMult = when (activeWeap.defId) {
-            "ax50" -> 0.44f
-            "mk18", "xr9" -> 0.68f
-            else -> 0.78f
-        }
-        val fovKick = (if (isSprintingActive) 5.5f else 0f) + (if (dashTimer > 0f) 10f else 0f) + recoilKick * 1.1f
-        val effectiveFov = (settings.fovDeg * (1f - adsBlend * (1f - adsZoomMult)) + fovKick * (1f - adsBlend)).coerceIn(28f, 108f)
-        val camY = 1.62f + sin(walkPhase) * (0.045f * (1f - adsBlend * 0.7f))
-        val aimPitch = (pitch + recoilPitchOffset).coerceIn(-0.68f, 0.64f)
-        val cosP = cos(aimPitch)
-        val lookX = px + sin(yaw) * cosP
-        val lookY = camY + sin(aimPitch)
-        val lookZ = pz - cos(yaw) * cosP
+        // Project through the SAME camera the renderer uses for this frame (position,
+        // shake-offset yaw/pitch, walk bob and effective FOV all come from RenderFrame),
+        // so damage numbers stay pinned to their targets while ADS/sprint/shake move.
+        val frame = currentRenderFrame
+        val cosP = cos(frame.pitch)
+        val lookX = frame.camX + sin(frame.yaw) * cosP
+        val lookY = frame.camY + sin(frame.pitch)
+        val lookZ = frame.camZ - cos(frame.yaw) * cosP
 
-        Matrix.perspectiveM(projM, 0, effectiveFov, viewportAspect, 0.1f, 80f)
-        Matrix.setLookAtM(viewM, 0, px, camY, pz, lookX, lookY, lookZ, 0f, 1f, 0f)
+        Matrix.perspectiveM(projM, 0, frame.fovDeg.coerceIn(28f, 108f), viewportAspect, 0.1f, 80f)
+        Matrix.setLookAtM(viewM, 0, frame.camX, frame.camY, frame.camZ, lookX, lookY, lookZ, 0f, 1f, 0f)
         Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0)
 
         val out = ArrayList<FloatingDamageUi>(floatingDamages.size)

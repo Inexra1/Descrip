@@ -1,7 +1,10 @@
 package com.example
 
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -9,11 +12,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.material3.Text
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -55,6 +67,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var saveRepo: SaveRepository
     private lateinit var glView: GLSurfaceView
 
+    private val rendererErrorState = mutableStateOf<String?>(null)
+
     private val pressedKeys = mutableSetOf<Int>()
     private var lastAppliedResolution: ResolutionPreset = ResolutionPreset.NATIVE_1080
     private var settingsModifiedByUser = false
@@ -68,6 +82,7 @@ class MainActivity : ComponentActivity() {
         audioEngine = AudioEngine()
         saveRepo = SaveRepository(applicationContext)
         simulation = SimulationEngine(audio = audioEngine)
+        simulation.hapticFeedback = { kind -> performHaptic(kind) }
 
         simulation.onRunFinished = { stats, barrelKillsRun, difficulty ->
             lifecycleScope.launch {
@@ -76,10 +91,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        simulation.onSaveRequested = { slotId, wave, credits, hp, maxHp, priId, secId, medkits, traps, kills, diff ->
+        simulation.onSaveRequested = { slotId, snapshot ->
             lifecycleScope.launch {
                 val ts = SimpleDateFormat("MM/dd HH:mm", Locale.US).format(Date())
-                saveRepo.saveRunCheckpoint(slotId, wave, credits, hp, maxHp, priId, secId, medkits, traps, kills, diff, ts)
+                saveRepo.saveRunCheckpoint(slotId, snapshot, ts)
                 val allSaves = saveRepo.loadAllSavedRuns()
                 simulation.hydratePersistent(
                     simulation.uiState.value.settings,
@@ -103,7 +118,12 @@ class MainActivity : ComponentActivity() {
             setEGLContextClientVersion(2)
             preserveEGLContextOnPause = true
             setZOrderMediaOverlay(false)
-            setRenderer(GlGameRenderer(simulation))
+            setRenderer(
+                GlGameRenderer(simulation) { message ->
+                    // Invoked on the GL thread; hop to the UI thread before touching Compose state
+                    runOnUiThread { rendererErrorState.value = message.takeIf { it.isNotBlank() } }
+                }
+            )
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
         }
 
@@ -112,6 +132,7 @@ class MainActivity : ComponentActivity() {
                 ZombieSiegeRoot(
                     glView = glView,
                     simulation = simulation,
+                    rendererError = rendererErrorState.value,
                     onSaveSettings = { newSettings ->
                         settingsModifiedByUser = true
                         simulation.updateSettings(newSettings)
@@ -135,7 +156,25 @@ class MainActivity : ComponentActivity() {
                                 medkits = data.medkits,
                                 traps = data.traps,
                                 kills = data.kills,
-                                difficulty = data.difficulty
+                                difficulty = data.difficulty,
+                                grenades = data.grenades,
+                                primaryLevel = data.primaryLevel,
+                                primaryAmmoInMag = data.primaryAmmoInMag,
+                                primaryReserveAmmo = data.primaryReserveAmmo,
+                                secondaryLevel = data.secondaryLevel,
+                                secondaryAmmoInMag = data.secondaryAmmoInMag,
+                                secondaryReserveAmmo = data.secondaryReserveAmmo,
+                                ownedWeaponsSaved = data.ownedWeapons,
+                                openDoorIds = data.openDoorIds,
+                                completedObjectiveIds = data.completedObjectiveIds,
+                                barricadeHp = data.barricadeHp,
+                                damageUpgradeLevelSaved = data.damageUpgradeLevel,
+                                reloadUpgradeLevelSaved = data.reloadUpgradeLevel,
+                                medicalPurchasesSaved = data.medicalPurchases,
+                                shieldSaved = data.shield,
+                                activeSlotIndexSaved = data.activeSlotIndex,
+                                pendingAmbushSaved = data.pendingExtractionAmbush,
+                                ambushActiveSaved = data.extractionAmbushActive
                             )
                         }
                     },
@@ -278,6 +317,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Subtle, null-safe device haptics (engine already rate-limits + honours the setting). */
+    private fun performHaptic(kind: Int) {
+        val vibrator = getSystemService(Vibrator::class.java) ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val (durationMs, amplitude) = when (kind) {
+                    SimulationEngine.HAPTIC_FIRE -> 12L to 70
+                    SimulationEngine.HAPTIC_DAMAGE -> 35L to 180
+                    SimulationEngine.HAPTIC_IMPACT -> 25L to 140
+                    else -> 90L to 220 // HAPTIC_BOSS
+                }
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
+            } else {
+                val ms = when (kind) {
+                    SimulationEngine.HAPTIC_FIRE -> 12L
+                    SimulationEngine.HAPTIC_DAMAGE -> 35L
+                    SimulationEngine.HAPTIC_IMPACT -> 25L
+                    else -> 90L
+                }
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(longArrayOf(0L, ms), -1)
+            }
+        } catch (_: Exception) {
+            // No vibrator hardware / permission quirk: haptics are best-effort only
+        }
+    }
+
     private fun hideSystemBars() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -289,6 +355,7 @@ class MainActivity : ComponentActivity() {
 private fun ZombieSiegeRoot(
     glView: GLSurfaceView,
     simulation: SimulationEngine,
+    rendererError: String? = null,
     onSaveSettings: (com.example.data.GameSettings) -> Unit,
     onPreviewAudio: (Float, Float) -> Unit,
     onTestSfx: (Float) -> Unit,
@@ -325,6 +392,33 @@ private fun ZombieSiegeRoot(
                 },
                 modifier = Modifier.fillMaxSize()
             )
+        }
+
+        // Clean fallback notice if the GL program failed to compile/link (no silent black screen)
+        if (rendererError != null) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(BgDark.copy(alpha = 0.88f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "3D RENDERER UNAVAILABLE",
+                        color = Color(0xFFFFB77D),
+                        fontSize = 18.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Graphics initialization failed on this device.\n$rendererError",
+                        color = Color(0xFFA0AEB8),
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = 10.dp)
+                    )
+                }
+            }
         }
 
         when (state.screen) {

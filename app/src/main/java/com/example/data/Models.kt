@@ -332,7 +332,8 @@ data class GameSettings(
     val controlMode: ControlMode = ControlMode.MOBILE_LANDSCAPE,
     val showTouchHud: Boolean = true,
     val touchOpacity: Float = 0.90f,
-    val difficulty: DifficultyLevel = DifficultyLevel.OPERATIVE
+    val difficulty: DifficultyLevel = DifficultyLevel.OPERATIVE,
+    val hapticsEnabled: Boolean = true
 )
 
 data class CareerStats(
@@ -359,6 +360,36 @@ data class SavedRunSummary(
     val primaryWeaponName: String,
     val timestampLabel: String,
     val score: Int
+)
+
+/**
+ * Full wave-start checkpoint payload (SaveRepository schema v2).
+ * Every progress field has a backward-compatible default so legacy v1
+ * saves (which only stored wave/credits/hp/weapons/supplies) still load.
+ */
+data class CheckpointSnapshot(
+    val wave: Int,
+    val credits: Int,
+    val hp: Int,
+    val maxHp: Int,
+    val primaryWeapon: WeaponState,
+    val secondaryWeapon: WeaponState?,
+    val medkits: Int,
+    val traps: Int,
+    val kills: Int,
+    val difficulty: DifficultyLevel,
+    val grenades: Int = 2,
+    val shield: Int = 0,
+    val activeSlotIndex: Int = 0,
+    val ownedWeapons: List<WeaponState> = emptyList(),
+    val damageUpgradeLevel: Int = 1,
+    val reloadUpgradeLevel: Int = 1,
+    val medicalPurchases: Map<MedicalItemType, Int> = emptyMap(),
+    val openDoorIds: Set<String> = emptySet(),
+    val completedObjectiveIds: Set<String> = emptySet(),
+    val barricadeHp: Map<String, Float> = emptyMap(),
+    val pendingExtractionAmbush: Boolean = false,
+    val extractionAmbushActive: Boolean = false
 )
 
 data class BackpackEntry(

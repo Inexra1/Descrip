@@ -120,7 +120,19 @@ class FacilityMap {
         Aabb(-18.5f, -5.0f, -16.5f, -3.0f, 1.5f, "crate"),
         Aabb(16.0f, 2.5f, 18.2f, 4.5f, 1.5f, "crate"),
         Aabb(-11.0f, 13.0f, -8.5f, 15.5f, 2.4f, "crate"),
-        Aabb(10.0f, 13.0f, 12.5f, 15.5f, 2.4f, "crate")
+        Aabb(10.0f, 13.0f, 12.5f, 15.5f, 2.4f, "crate"),
+        // Facility prop colliders (specimen tanks & consoles drawn by GlGameRenderer.drawFacilityProps;
+        // tag "prop" = solid for player/enemies/navigation, skipped by the static-wall draw loop)
+        // Containment tanks: 1.3m square footprint, ~3.6m tall
+        Aabb(-8.25f, -17.45f, -6.95f, -16.15f, 3.6f, "prop"),
+        Aabb(6.95f, -17.45f, 8.25f, -16.15f, 3.6f, "prop"),
+        Aabb(-8.85f, -6.85f, -7.55f, -5.55f, 3.6f, "prop"),
+        Aabb(7.55f, 5.55f, 8.85f, 6.85f, 3.6f, "prop"),
+        Aabb(12.55f, -6.65f, 13.85f, -5.35f, 3.6f, "prop"),
+        // Research consoles: 1.6m x 0.65m footprint, ~1.6m tall (yaw 0/PI -> axis-aligned)
+        Aabb(-15.0f, -7.225f, -13.4f, -6.575f, 1.6f, "prop"),
+        Aabb(13.4f, 6.575f, 15.0f, 7.225f, 1.6f, "prop"),
+        Aabb(-19.6f, 18.375f, -18.0f, 19.025f, 1.6f, "prop")
     )
 
     val doors: MutableList<InteractiveDoor> = mutableListOf()
@@ -141,29 +153,9 @@ class FacilityMap {
         SpawnPoint(18f, 17f, "EXTRACTION AIRLOCK"),
         SpawnPoint(7f, 18f, "EXTRACTION AIRLOCK"),
         // Atrium backup flanking vents
-        SpawnPoint(-8.5f, -5.5f, "MAIN ATRIUM"),
-        SpawnPoint(8.5f, 5.5f, "MAIN ATRIUM")
-    )
-
-    val waypointPositions: List<Pair<Float, Float>> = listOf(
-        0f to 0f,
-        0f to -6.5f,
-        0f to -10.5f,
-        0f to -17f,
-        -7.5f to 0f,
-        -12f to 0f,
-        -18f to 0f,
-        7.5f to 0f,
-        12f to 0f,
-        18f to 0f,
-        -4f to 6f,
-        -4f to 10.5f,
-        -16f to 6f,
-        -16f to 10.5f,
-        16f to 6f,
-        16f to 10.5f,
-        -4f to 14f,
-        6f to 14f
+        // Offset clear of the specimen-tank colliders flanking the atrium vents
+        SpawnPoint(-8.5f, -4.6f, "MAIN ATRIUM"),
+        SpawnPoint(8.5f, 4.6f, "MAIN ATRIUM")
     )
 
     init {
@@ -250,6 +242,12 @@ class FacilityMap {
         )
     }
 
+    /**
+     * Barricades are ENEMY-ONLY colliders: they physically block/siege enemies
+     * (callers pass includeBarricades = true for enemy siege checks), while the
+     * player always passes through them (includeBarricades = false) so active
+     * barricades can never soft-lock wing/objective access or trap the operator.
+     */
     fun activeSolidObstacles(includeBarricades: Boolean = true): List<Aabb> {
         val list = ArrayList<Aabb>(staticWalls.size + doors.size + barricades.size)
         list.addAll(staticWalls)
@@ -272,4 +270,7 @@ class FacilityMap {
     }
 
     fun lockedDoorCount(): Int = doors.count { !it.isOpen }
+
+    /** Solid facility props (tanks/consoles) — collision + navigation only, drawn separately. */
+    fun propColliders(): List<Aabb> = staticWalls.filter { it.tag == "prop" }
 }

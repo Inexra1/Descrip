@@ -16,7 +16,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class GlGameRenderer(
-    private val engine: SimulationEngine
+    private val engine: SimulationEngine,
+    private val onRendererError: (String) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
     private var program = 0
@@ -24,6 +25,8 @@ class GlGameRenderer(
     private var uModel = 0
     private var uColor = 0
     private var uUseTex = 0
+    private var uTexLoc = 0
+    private var uNormalMat = 0
     private var uFogColor = 0
     private var uFogEnd = 0
     private var uCamPos = 0
@@ -46,6 +49,16 @@ class GlGameRenderer(
     private lateinit var cubeBuf: FloatBuffer
     private lateinit var planeBuf: FloatBuffer
 
+    private val invModelScratch = FloatArray(16)
+    private val normalScratch = FloatArray(16)
+    private val normalMat3Scratch = FloatArray(9)
+
+    // Lerped per-wing accent tint (see wingAccentForRoom), eases on room transitions
+    private var accentR = 0.55f
+    private var accentG = 0.65f
+    private var accentB = 0.85f
+    private var rendererErrorReported = false
+
     private val projMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
     private val vpMatrix = FloatArray(16)
@@ -59,6 +72,7 @@ class GlGameRenderer(
     private val vertexShaderCode = """
         uniform mat4 uMvp;
         uniform mat4 uModel;
+        uniform mat3 uNormalMat;
         attribute vec3 aPos;
         attribute vec3 aNorm;
         attribute vec2 aUv;
@@ -68,7 +82,7 @@ class GlGameRenderer(
         void main() {
             vec4 wp = uModel * vec4(aPos, 1.0);
             vWorldPos = wp.xyz;
-            vNorm = normalize(mat3(uModel) * aNorm);
+            vNorm = normalize(uNormalMat * aNorm);
             vUv = aUv;
             gl_Position = uMvp * vec4(aPos, 1.0);
         }
@@ -119,6 +133,7 @@ class GlGameRenderer(
     """.trimIndent()
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        rendererErrorReported = false
         GLES20.glClearColor(0.063f, 0.078f, 0.09f, 1f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glEnable(GLES20.GL_BLEND)
@@ -139,6 +154,14 @@ class GlGameRenderer(
         uLight1Col = GLES20.glGetUniformLocation(program, "uLight1Col")
         uLight2Pos = GLES20.glGetUniformLocation(program, "uLight2Pos")
         uLight2Col = GLES20.glGetUniformLocation(program, "uLight2Col")
+        uTexLoc = GLES20.glGetUniformLocation(program, "uTex")
+        uNormalMat = GLES20.glGetUniformLocation(program, "uNormalMat")
+        if (program != 0) {
+            // Explicitly bind the texture sampler to unit 0 (never rely on the default)
+            GLES20.glUseProgram(program)
+            GLES20.glUniform1i(uTexLoc, 0)
+            onRendererError("") // clear any stale fallback notice from a previous surface
+        }
         aPos = GLES20.glGetAttribLocation(program, "aPos")
         aNorm = GLES20.glGetAttribLocation(program, "aNorm")
         aUv = GLES20.glGetAttribLocation(program, "aUv")
@@ -163,11 +186,12 @@ class GlGameRenderer(
     override fun onDrawFrame(gl: GL10?) {
         // GLSurfaceView's continuous mode is display-vsynced; never stall the GL thread.
         // Menus and pause switch to WHEN_DIRTY in MainActivity.
-        val targetFps = engine.uiState.value.settings.targetFps.coerceIn(30, 120)
+        // Feed the raw display delta to the engine's fixed-step accumulator: gameplay
+        // advances in identical 1/60s substeps on 30/60/120 Hz displays (the engine
+        // clamps hitch deltas and caps substeps per frame to avoid a spiral of death).
         val now = System.nanoTime()
         val rawDt = (now - lastFrameNs) / 1_000_000_000f
-        val maxDt = if (targetFps <= 60) 0.05f else 0.033f
-        val dt = if (rawDt > 0.25f) 0.016f else rawDt.coerceIn(0f, maxDt)
+        val dt = if (rawDt > 0.25f) SimulationEngine.FIXED_DT else rawDt
         lastFrameNs = now
 
         if (program == 0) return
@@ -184,7 +208,15 @@ class GlGameRenderer(
         GLES20.glDepthMask(true)
         lastBoundBuf = null
 
+        // Per-wing accent tint follows the player's current room (lerped for soft transitions)
+        val roomAccent = wingAccentForRoom(engine.uiState.value.currentRoomName)
+        val accentLerp = (dt * 2.5f).coerceIn(0f, 1f)
+        accentR += (roomAccent.first - accentR) * accentLerp
+        accentG += (roomAccent.second - accentG) * accentLerp
+        accentB += (roomAccent.third - accentB) * accentLerp
+
         GLES20.glUseProgram(program)
+        GLES20.glUniform1i(uTexLoc, 0)
         GLES20.glUniform3f(uFogColor, fogR, fogG, fogB)
         GLES20.glUniform1f(uFogEnd, f.fogEnd)
         GLES20.glUniform3f(uCamPos, f.camX, f.camY, f.camZ)
@@ -197,10 +229,14 @@ class GlGameRenderer(
         GLES20.glUniform3f(uLight0Pos, fx, f.camY, fz)
         GLES20.glUniform3f(uLight0Col, 0.72f + mf * 1.8f, 0.78f + mf * 1.2f, 0.74f + mf * 0.35f)
 
-        // Light 1: Central facility emergency strobe light
-        val l1r = if (f.isHorde) 1.55f * (0.5f + strobe * 0.5f) else if (f.isBoss) 1.25f else 0.65f
-        val l1g = if (f.isHorde) 0.18f else if (f.isBoss) 0.55f else 0.90f
-        val l1b = if (f.isHorde) 0.15f else if (f.isBoss) 0.18f else 0.72f
+        // Light 1: Central facility emergency strobe light, wing-tinted outside alarm states
+        val l1BaseR = if (f.isHorde) 1.55f * (0.5f + strobe * 0.5f) else if (f.isBoss) 1.25f else 0.65f
+        val l1BaseG = if (f.isHorde) 0.18f else if (f.isBoss) 0.55f else 0.90f
+        val l1BaseB = if (f.isHorde) 0.15f else if (f.isBoss) 0.18f else 0.72f
+        val accentMix = if (f.isHorde || f.isBoss) 0.20f else 0.55f
+        val l1r = l1BaseR * (1f - accentMix) + accentR * accentMix
+        val l1g = l1BaseG * (1f - accentMix) + accentG * accentMix
+        val l1b = l1BaseB * (1f - accentMix) + accentB * accentMix
         GLES20.glUniform3f(uLight1Pos, 0f, 3.8f, 0f)
         GLES20.glUniform3f(uLight1Col, l1r, l1g, l1b)
 
@@ -251,20 +287,28 @@ class GlGameRenderer(
         drawBox(-9.2f, 3.72f, 0f, 0.22f, 0.22f, 34f, 0, 0.34f, 0.24f, 0.18f, 1f, 0.05f)
         drawBox(9.2f, 3.72f, 0f, 0.22f, 0.22f, 34f, 0, 0.24f, 0.32f, 0.35f, 1f, 0.05f)
 
-        // Overhead emergency strip lights with protective housing cages
+        // Overhead emergency strip lights with protective housing cages (culled beyond fog)
         for (lx in listOf(-16f, 0f, 16f)) {
             for (lz in listOf(-14f, 0f, 14f)) {
+                if (isBeyondFog(lx, lz, f)) continue
                 val r = if (f.isHorde || f.isBoss) 0.98f else 0.74f
                 val g = if (f.isHorde) 0.20f else if (f.isBoss) 0.54f else 0.88f
                 val b = if (f.isHorde) 0.16f else if (f.isBoss) 0.16f else 0.80f
                 val boost = 0.65f + strobe * 0.35f
+                // Subtle per-wing identity: tint each strip toward its own wing's accent
+                val stripAccent = wingAccentAt(lx, lz)
+                val stripMix = if (f.isHorde || f.isBoss) 0.12f else 0.40f
+                val sr = (r * (1f - stripMix) + stripAccent.first * stripMix) * boost
+                val sg = (g * (1f - stripMix) + stripAccent.second * stripMix) * boost
+                val sb = (b * (1f - stripMix) + stripAccent.third * stripMix) * boost
                 drawBox(lx, 4.18f, lz, 3.4f, 0.12f, 0.48f, 0, 0.16f, 0.19f, 0.22f, 1f, 0.05f)
-                drawBox(lx, 4.09f, lz, 3.0f, 0.07f, 0.24f, 0, r * boost, g * boost, b * boost, 1f, 1f)
+                drawBox(lx, 4.09f, lz, 3.0f, 0.07f, 0.24f, 0, sr, sg, sb, 1f, 1f)
             }
         }
 
         // Static walls, pillars (with steel cap & base trim), and crates
         for (w in f.staticWalls) {
+            if (w.tag == "prop") continue // tanks/consoles: drawn by drawFacilityProps below
             val isCrate = w.tag == "crate"
             val tex = if (isCrate) texCrate else texWall
             val tint = if (w.tag == "pillar") 0.88f else 1f
@@ -278,7 +322,7 @@ class GlGameRenderer(
         }
 
         // Detailed multi-part environmental props (bio-containment tanks & control consoles)
-        drawFacilityProps(f.simTime)
+        drawFacilityProps(f)
 
         // Multi-part interactive blast doors with bulkhead frame & status beacons
         for (d in f.doors) {
@@ -516,7 +560,8 @@ class GlGameRenderer(
         }
     }
 
-    private fun drawFacilityProps(simTime: Float) {
+    private fun drawFacilityProps(f: RenderFrame) {
+        val simTime = f.simTime
         val bioPulse = 0.78f + 0.22f * sin(simTime * 2.2f)
         // Bio-research containment tanks (Containment Lab & Atrium corners)
         val tanks = listOf(
@@ -527,6 +572,7 @@ class GlGameRenderer(
             13.2f to -6.0f
         )
         for ((tx, tz) in tanks) {
+            if (isBeyondFog(tx, tz, f)) continue
             drawBox(tx, 0.35f, tz, 1.3f, 0.7f, 1.3f, 0, 0.18f, 0.22f, 0.26f, 1f, 0.05f)
             drawBox(tx, 3.3f, tz, 1.3f, 0.5f, 1.3f, 0, 0.18f, 0.22f, 0.26f, 1f, 0.05f)
             // Specimen silhouette inside tank (drawn opaque before translucent fluid)
@@ -548,6 +594,7 @@ class GlGameRenderer(
             Triple(-18.8f, 18.7f, 3.14f)
         )
         for ((cx, cz, cYaw) in consoles) {
+            if (isBeyondFog(cx, cz, f)) continue
             drawRotatedBox(cx, 0.65f, cz, 1.6f, 1.3f, 0.65f, cYaw, 0.18f, 0.21f, 0.25f, 0.05f)
             drawRotatedBox(cx, 1.25f, cz, 1.25f, 0.52f, 0.12f, cYaw, 0.92f, 0.58f, 0.18f, 0.92f)
         }
@@ -683,6 +730,7 @@ class GlGameRenderer(
             val relZ = (((worldZ - f.camZ) % span) + span) % span - span * 0.5f
             val mx = f.camX + relX
             val mz = f.camZ + relZ
+            if (isBeyondFog(mx, mz, f)) continue
             val my = 0.6f + ((seed * 3.7f + t * 0.14f) % 3.1f)
             val twinkle = 0.18f + 0.18f * sin(t * 1.8f + seed * 5.2f)
             val sz = 0.028f + (i % 3) * 0.012f
@@ -701,6 +749,7 @@ class GlGameRenderer(
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
         GLES20.glUniformMatrix4fv(uMvp, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(uModel, 1, false, modelMatrix, 0)
+        uploadNormalMatrix()
         GLES20.glUniform4f(uColor, r, g, b, a)
         GLES20.glUniform1f(uEmissive, emissive)
         if (texId != 0) {
@@ -758,6 +807,7 @@ class GlGameRenderer(
     private fun drawRawCube(texId: Int, r: Float, g: Float, b: Float, a: Float, emissive: Float) {
         GLES20.glUniformMatrix4fv(uMvp, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(uModel, 1, false, modelMatrix, 0)
+        uploadNormalMatrix()
         GLES20.glUniform4f(uColor, r, g, b, a)
         GLES20.glUniform1f(uEmissive, emissive)
         if (texId != 0) {
@@ -786,10 +836,78 @@ class GlGameRenderer(
         GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, stride, buf)
     }
 
+    /**
+     * Uploads the inverse-transpose of the model upper 3x3 as the normal matrix.
+     * Correct under non-uniform scale (plain mat3(uModel) skews lighting on stretched boxes).
+     */
+    private fun uploadNormalMatrix() {
+        if (uNormalMat == 0) return
+        if (Matrix.invertM(invModelScratch, 0, modelMatrix, 0)) {
+            Matrix.transposeM(normalScratch, 0, invModelScratch, 0)
+        } else {
+            Matrix.setIdentityM(normalScratch, 0)
+        }
+        // Pack the mat3 (column-major) out of the transposed mat4 scratch
+        normalMat3Scratch[0] = normalScratch[0]
+        normalMat3Scratch[1] = normalScratch[1]
+        normalMat3Scratch[2] = normalScratch[2]
+        normalMat3Scratch[3] = normalScratch[4]
+        normalMat3Scratch[4] = normalScratch[5]
+        normalMat3Scratch[5] = normalScratch[6]
+        normalMat3Scratch[6] = normalScratch[8]
+        normalMat3Scratch[7] = normalScratch[9]
+        normalMat3Scratch[8] = normalScratch[10]
+        GLES20.glUniformMatrix3fv(uNormalMat, 1, false, normalMat3Scratch, 0)
+    }
+
+    /** True when (x, z) lies beyond the fogged-out range and drawing it would be wasted work. */
+    private fun isBeyondFog(x: Float, z: Float, f: RenderFrame): Boolean {
+        val dx = x - f.camX
+        val dz = z - f.camZ
+        val limit = f.fogEnd + 2f
+        return dx * dx + dz * dz > limit * limit
+    }
+
+    /** Subtle per-wing accent RGB keyed by FacilityMap room name (no extra textures/memory). */
+    private fun wingAccentForRoom(roomName: String): Triple<Float, Float, Float> = when (roomName) {
+        "MAIN ATRIUM" -> Triple(0.55f, 0.65f, 0.85f)       // cool slate
+        "ARMORY BAY" -> Triple(0.45f, 0.65f, 1.05f)        // steel-blue
+        "MEDICAL CORRIDOR" -> Triple(0.45f, 1.00f, 1.05f)  // sterile cyan
+        "CONTAINMENT LAB" -> Triple(0.55f, 1.05f, 0.55f)   // bio-green
+        "REACTOR WING" -> Triple(1.10f, 0.75f, 0.35f)      // warm amber
+        "EXTRACTION AIRLOCK" -> Triple(1.05f, 0.45f, 0.40f) // hazard red
+        else -> Triple(0.55f, 0.65f, 0.85f)
+    }
+
+    private fun wingAccentAt(x: Float, z: Float): Triple<Float, Float, Float> = when {
+        z >= 8f && x < 0f -> wingAccentForRoom("REACTOR WING")
+        z >= 8f -> wingAccentForRoom("EXTRACTION AIRLOCK")
+        z < -8f -> wingAccentForRoom("CONTAINMENT LAB")
+        x < -10f -> wingAccentForRoom("ARMORY BAY")
+        x > 10f -> wingAccentForRoom("MEDICAL CORRIDOR")
+        else -> wingAccentForRoom("MAIN ATRIUM")
+    }
+
+    private fun reportRendererError(message: String) {
+        android.util.Log.e("GlGameRenderer", message)
+        if (!rendererErrorReported) {
+            rendererErrorReported = true
+            onRendererError(message)
+        }
+    }
+
     private fun linkProgram(vsCode: String, fsCode: String): Int {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsCode)
         val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsCode)
         val p = GLES20.glCreateProgram()
+        if (vs == 0 || fs == 0) {
+            // compileShader already surfaced the info log; never attach invalid shader ids
+            reportRendererError("Shader compilation failed; renderer disabled (see logcat GlGameRenderer).")
+            GLES20.glDeleteProgram(p)
+            if (vs != 0) GLES20.glDeleteShader(vs)
+            if (fs != 0) GLES20.glDeleteShader(fs)
+            return 0
+        }
         GLES20.glAttachShader(p, vs)
         GLES20.glAttachShader(p, fs)
         GLES20.glLinkProgram(p)
@@ -797,7 +915,7 @@ class GlGameRenderer(
         GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, linked, 0)
         if (linked[0] == 0) {
             val log = GLES20.glGetProgramInfoLog(p)
-            android.util.Log.e("GlGameRenderer", "Program link failed: $log")
+            reportRendererError("Program link failed: $log")
             GLES20.glDeleteProgram(p)
             GLES20.glDeleteShader(vs)
             GLES20.glDeleteShader(fs)
@@ -818,7 +936,7 @@ class GlGameRenderer(
         GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, compiled, 0)
         if (compiled[0] == 0) {
             val log = GLES20.glGetShaderInfoLog(s)
-            android.util.Log.e("GlGameRenderer", "Shader compile failed ($type): $log")
+            reportRendererError("Shader compile failed ($type): $log")
             GLES20.glDeleteShader(s)
             return 0
         }

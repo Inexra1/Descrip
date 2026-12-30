@@ -18,7 +18,7 @@ class NavigationGrid(
     private val cols = ((maxX - minX) / cellSize).toInt().coerceAtLeast(1)
     private val rows = ((maxZ - minZ) / cellSize).toInt().coerceAtLeast(1)
     private val blocked = BooleanArray(cols * rows)
-    private val distField = IntArray(cols * rows)
+    private val distField = IntArray(cols * rows) { Int.MAX_VALUE }
     private val queue = IntArray(cols * rows)
 
     private var lastTargetCell = -1
@@ -90,6 +90,10 @@ class NavigationGrid(
             }
         }
     }
+
+    /** True when the flow field has a finite BFS distance for the cell containing (x, z). */
+    fun isReachable(x: Float, z: Float): Boolean =
+        distField[idx(toCol(x), toRow(z))] != Int.MAX_VALUE
 
     /**
      * Returns a normalized XZ direction vector leading around obstacles toward the target.

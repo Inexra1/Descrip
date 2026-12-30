@@ -119,6 +119,7 @@ fun SettingsScreen(
     var controlMode by remember { mutableStateOf(initial.controlMode) }
     var showTouch by remember { mutableStateOf(initial.showTouchHud) }
     var touchOpacity by remember { mutableFloatStateOf(initial.touchOpacity) }
+    var haptics by remember { mutableStateOf(initial.hapticsEnabled) }
 
     val draft = GameSettings(
         graphicsQuality = quality,
@@ -132,7 +133,8 @@ fun SettingsScreen(
         controlMode = controlMode,
         showTouchHud = showTouch,
         touchOpacity = touchOpacity,
-        difficulty = initial.difficulty
+        difficulty = initial.difficulty,
+        hapticsEnabled = haptics
     )
     val hasUnsaved = draft != initial
 
@@ -175,6 +177,7 @@ fun SettingsScreen(
                             controlMode = d.controlMode
                             showTouch = d.showTouchHud
                             touchOpacity = d.touchOpacity
+                            haptics = d.hapticsEnabled
                             onPreviewAudio(d.sfxVolume, d.musicVolume)
                         },
                         style = TacticalButtonStyle.GHOST,
@@ -536,6 +539,27 @@ fun SettingsScreen(
                                 controlMode = if (it) ControlMode.MOBILE_LANDSCAPE else ControlMode.DESKTOP_KBM
                             },
                             modifier = Modifier.testTag("settings_touch_hud_switch"),
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = TertiaryContainer,
+                                checkedThumbColor = Tertiary
+                            )
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("HAPTIC FEEDBACK", style = MonoSmall, color = OnBgDark)
+                            Text("Subtle vibration on fire, damage, impacts and boss cues.", style = MaterialTheme.typography.bodySmall, color = MutedSteel)
+                        }
+                        Switch(
+                            checked = haptics,
+                            onCheckedChange = { haptics = it },
+                            modifier = Modifier.testTag("settings_haptics_switch"),
                             colors = SwitchDefaults.colors(
                                 checkedTrackColor = TertiaryContainer,
                                 checkedThumbColor = Tertiary

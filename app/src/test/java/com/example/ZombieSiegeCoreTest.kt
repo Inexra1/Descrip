@@ -3,6 +3,7 @@ package com.example
 import com.example.data.AppScreen
 import com.example.data.BossType
 import com.example.data.CareerMedal
+import com.example.data.CheckpointSnapshot
 import com.example.data.DifficultyLevel
 import com.example.data.GameCatalog
 import com.example.data.GameSettings
@@ -694,5 +695,377 @@ class ZombieSiegeCoreTest {
         assertFalse("Fresh run should have repairable/buildable barricades", engine.uiState.value.allBarricadesFull)
         repeat(3) { engine.buyDefenseItem(com.example.data.DefenseItemType.REINFORCED_BARRICADE) }
         assertTrue("allBarricadesFull must be true once all 3 barricades reach max HP", engine.uiState.value.allBarricadesFull)
+    }
+    // --- Helpers for the fix-verification tests below (yaw stays 0 unless aimed) ---
+
+    private fun savedEngine(wave: Int, credits: Int, difficulty: DifficultyLevel): SimulationEngine {
+        val engine = SimulationEngine(audio = null)
+        val saved = listOf(
+            SavedRunSummary(
+                slotId = 1,
+                wave = wave,
+                credits = credits,
+                hp = 100,
+                maxHp = 100,
+                primaryWeaponName = "MK-18 CARBINE",
+                timestampLabel = "test",
+                score = 0
+            )
+        )
+        engine.hydratePersistent(engine.uiState.value.settings, engine.uiState.value.careerStats, saved)
+        engine.loadSavedGame(1, "mk18", "m870", 2, 1, difficulty)
+        return engine
+    }
+
+    /** Drives the player (yaw = 0) to a world waypoint at fixed timestep. */
+    private fun moveTo(engine: SimulationEngine, targetX: Float, targetZ: Float, maxSteps: Int = 3000) {
+        var steps = 0
+        while (steps < maxSteps) {
+            val f = engine.currentRenderFrame
+            val dx = targetX - f.camX
+            val dz = targetZ - f.camZ
+            if (kotlin.math.hypot(dx.toDouble(), dz.toDouble()) < 0.6) break
+            // With yaw = 0, move input (x, z) maps 1:1 to world (x, z) velocity.
+            engine.setMoveInput(dx.coerceIn(-1f, 1f), dz.coerceIn(-1f, 1f))
+            engine.step(SimulationEngine.FIXED_DT)
+            steps++
+        }
+        engine.setMoveInput(0f, 0f)
+        repeat(3) { engine.step(SimulationEngine.FIXED_DT) }
+    }
+
+    private fun interactAt(engine: SimulationEngine) {
+        repeat(2) { engine.step(SimulationEngine.FIXED_DT) }
+        engine.triggerInteract()
+        repeat(2) { engine.step(SimulationEngine.FIXED_DT) }
+    }
+
+    @Test
+    fun playerPassesActiveBarricadesWhileEnemiesStillSiegeThem() {
+        // Enemy-only collider contract at the map level
+        val map = FacilityMap()
+        assertTrue(
+            "Enemy siege obstacle list must include active barricades",
+            map.activeSolidObstacles(includeBarricades = true).any { it.tag == "barricade" }
+        )
+        assertTrue(
+            "Player obstacle list must exclude barricades (enemy-only colliders)",
+            map.activeSolidObstacles(includeBarricades = false).none { it.tag == "barricade" }
+        )
+
+        val engine = savedEngine(wave = 1, credits = 2000, difficulty = DifficultyLevel.RECRUIT)
+        assertEquals("Armory + Medical barricades start active", 2, engine.uiState.value.barricadeCount)
+
+        // Walk straight through the ACTIVE Armory barricade doorway (x = -10, z = 0)
+        moveTo(engine, -14f, 0f)
+        assertTrue(
+            "Player must pass through the active barricade into the Armory (camX=${engine.currentRenderFrame.camX})",
+            engine.currentRenderFrame.camX < -10.6f
+        )
+
+        // Enemies spawned outside the Armory must still stop and damage the barricade
+        // instead of walking through it: watch its rendered HP fraction drop while kiting.
+        fun armoryBarricadeHp(): Float? =
+            engine.currentRenderFrame.barricades.firstOrNull { kotlin.math.abs(it.box.centerX - (-10f)) < 0.01f }?.hpFraction
+
+        var sieged = false
+        var steps = 0
+        while (steps < 2400 && !sieged) {
+            val f = engine.currentRenderFrame
+            val nearest = f.enemies.minByOrNull { kotlin.math.hypot((it.x - f.camX).toDouble(), (it.z - f.camZ).toDouble()) }
+            if (nearest != null) {
+                val dx = nearest.x - f.camX
+                val dz = nearest.z - f.camZ
+                val dist = kotlin.math.hypot(dx.toDouble(), dz.toDouble())
+                if (dist < 2.5) {
+                    engine.setMoveInput((-dx).coerceIn(-1f, 1f), (-dz).coerceIn(-1f, 1f))
+                } else {
+                    engine.setMoveInput(0f, 0f)
+                }
+            }
+            engine.step(SimulationEngine.FIXED_DT)
+            val hp = armoryBarricadeHp()
+            if (hp != null && hp < 0.999f) sieged = true
+            steps++
+        }
+        assertTrue("Enemies must siege (damage) the active Armory barricade", sieged)
+    }
+
+    @Test
+    fun pauseMenuCheckpointSaveAndReload_restoresWingAndLoadoutProgress() {
+        val engine = savedEngine(wave = 1, credits = 8000, difficulty = DifficultyLevel.OPERATIVE)
+        var captured: CheckpointSnapshot? = null
+        engine.onSaveRequested = { _, snap -> captured = snap }
+
+        // Open the Extraction Airlock blast door (900 CR)
+        moveTo(engine, 12f, 0f)
+        moveTo(engine, 16f, 6.2f)
+        interactAt(engine)
+        assertTrue(
+            "Airlock door should be open after purchase",
+            engine.uiState.value.minimapDoors.any { it.isOpen && kotlin.math.abs((it.minX + it.maxX) * 0.5f - 16f) < 0.01f }
+        )
+
+        // Complete Power Relay A inside the Armory (also opens Containment Lab for free)
+        moveTo(engine, 12f, 0f)
+        moveTo(engine, 0f, 0f)
+        moveTo(engine, -10f, 0f)
+        moveTo(engine, -16f, -1f)
+        interactAt(engine)
+        assertEquals(1, engine.uiState.value.objective.completed)
+
+        // Fortify the (initially 0 HP) Reactor barricade + loadout upgrades
+        engine.buyDefenseItem(com.example.data.DefenseItemType.REINFORCED_BARRICADE)
+        engine.upgradeWeapon("mk18")
+        engine.buyGlobalDamageUpgrade()
+        engine.buyDefenseItem(com.example.data.DefenseItemType.CRYO_EMP_CHARGE)
+        engine.setFiring(true)
+        repeat(30) { engine.step(SimulationEngine.FIXED_DT) }
+        engine.setFiring(false)
+
+        // Pause-menu save must actually work and checkpoint the CURRENT wave
+        engine.pauseGame()
+        assertEquals(AppScreen.PAUSE_MENU, engine.uiState.value.screen)
+        engine.saveCheckpointNow(2)
+        assertNotNull("Pause-menu save must emit a checkpoint snapshot", captured)
+        val snap = captured!!
+        assertEquals(1, snap.wave)
+        assertTrue("door_airlock" in snap.openDoorIds)
+        assertTrue("obj_relay_a" in snap.completedObjectiveIds)
+        assertEquals(1500f, snap.barricadeHp["bar_reactor"] ?: -1f, 0.001f)
+        assertEquals(2, snap.primaryWeapon.level)
+        assertTrue("Ammo spent before saving must be captured (mag=${snap.primaryWeapon.ammoInMag})", snap.primaryWeapon.ammoInMag < 30)
+        assertEquals(3, snap.grenades)
+        assertEquals(2, snap.damageUpgradeLevel)
+
+        // Reload the captured snapshot into a fresh engine and verify restoration
+        val engine2 = SimulationEngine(audio = null)
+        engine2.hydratePersistent(
+            engine2.uiState.value.settings,
+            engine2.uiState.value.careerStats,
+            listOf(SavedRunSummary(2, snap.wave, snap.credits, snap.hp, snap.maxHp, "MK-18 CARBINE", "test", 0))
+        )
+        engine2.loadSavedGame(
+            slotId = 2,
+            primaryId = snap.primaryWeapon.defId,
+            secondaryId = snap.secondaryWeapon?.defId,
+            medkits = snap.medkits,
+            traps = snap.traps,
+            kills = snap.kills,
+            difficulty = snap.difficulty,
+            grenades = snap.grenades,
+            primaryLevel = snap.primaryWeapon.level,
+            primaryAmmoInMag = snap.primaryWeapon.ammoInMag,
+            primaryReserveAmmo = snap.primaryWeapon.reserveAmmo,
+            secondaryLevel = snap.secondaryWeapon?.level ?: 1,
+            secondaryAmmoInMag = snap.secondaryWeapon?.ammoInMag ?: -1,
+            secondaryReserveAmmo = snap.secondaryWeapon?.reserveAmmo ?: -1,
+            ownedWeaponsSaved = snap.ownedWeapons,
+            openDoorIds = snap.openDoorIds,
+            completedObjectiveIds = snap.completedObjectiveIds,
+            barricadeHp = snap.barricadeHp,
+            damageUpgradeLevelSaved = snap.damageUpgradeLevel,
+            reloadUpgradeLevelSaved = snap.reloadUpgradeLevel,
+            medicalPurchasesSaved = snap.medicalPurchases,
+            shieldSaved = snap.shield,
+            activeSlotIndexSaved = snap.activeSlotIndex
+        )
+        val restored = engine2.uiState.value
+        assertEquals(1, restored.wave)
+        assertEquals(2, restored.primaryWeapon.level)
+        assertEquals(snap.primaryWeapon.ammoInMag, restored.primaryWeapon.ammoInMag)
+        assertEquals(3, restored.grenadeCount)
+        assertEquals(2, restored.damageUpgradeLevel)
+        assertEquals(1, restored.objective.completed)
+        assertTrue(
+            "Airlock door open-state must survive reload",
+            restored.minimapDoors.any { it.isOpen && kotlin.math.abs((it.minX + it.maxX) * 0.5f - 16f) < 0.01f }
+        )
+        assertTrue(
+            "Reactor barricade must restore at full HP after reload",
+            engine2.currentRenderFrame.barricades.any {
+                kotlin.math.abs(it.box.centerX - (-4f)) < 0.01f &&
+                    kotlin.math.abs(it.box.centerZ - 8f) < 0.01f &&
+                    kotlin.math.abs(it.hpFraction - 1f) < 0.001f
+            }
+        )
+    }
+
+    @Test
+    fun fixedTimestep_parityAcrossFrameDtsAndHitchClamp() {
+        fun driven(frameDt: Float, calls: Int): SimulationEngine {
+            val engine = SimulationEngine(audio = null)
+            engine.startNewGame()
+            engine.setMoveInput(0f, -1f)
+            repeat(calls) { engine.step(frameDt) }
+            return engine
+        }
+
+        // Same 1.0s of gameplay sliced at 120 Hz / 60 Hz / 30 Hz -> identical simulation
+        val at120Hz = driven(SimulationEngine.FIXED_DT / 2f, 120)
+        val at60Hz = driven(SimulationEngine.FIXED_DT, 60)
+        val at30Hz = driven(SimulationEngine.FIXED_DT * 2f, 30)
+
+        assertEquals(at60Hz.currentRenderFrame.simTime, at120Hz.currentRenderFrame.simTime, 0.001f)
+        assertEquals(at60Hz.currentRenderFrame.simTime, at30Hz.currentRenderFrame.simTime, 0.001f)
+        assertTrue("Fixed-step sim time should be ~1s (was ${at60Hz.currentRenderFrame.simTime})", at60Hz.currentRenderFrame.simTime > 0.99f)
+        assertEquals(at60Hz.currentRenderFrame.camZ, at120Hz.currentRenderFrame.camZ, 0.01f)
+        assertEquals(at60Hz.currentRenderFrame.camZ, at30Hz.currentRenderFrame.camZ, 0.01f)
+        assertEquals(at60Hz.currentRenderFrame.camX, at120Hz.currentRenderFrame.camX, 0.01f)
+        assertEquals(at60Hz.currentRenderFrame.camX, at30Hz.currentRenderFrame.camX, 0.01f)
+
+        // A huge hitch delta is clamped: at most MAX_SUBSTEPS fixed steps run in one frame
+        val hitched = SimulationEngine(audio = null)
+        hitched.startNewGame()
+        hitched.step(10f)
+        val expectedMax = SimulationEngine.MAX_SUBSTEPS * SimulationEngine.FIXED_DT
+        assertTrue(
+            "Hitch clamp: simTime ${hitched.currentRenderFrame.simTime} must not exceed $expectedMax",
+            hitched.currentRenderFrame.simTime <= expectedMax + 0.001f
+        )
+        assertTrue("Hitch clamp should still run the capped substeps", hitched.currentRenderFrame.simTime > 0.08f)
+    }
+
+    @Test
+    fun deferredExtractionAmbush_preservesBossBountyWhenThirdObjectiveCompletesMidBossFight() {
+        val engine = savedEngine(wave = 5, credits = 10000, difficulty = DifficultyLevel.RECRUIT)
+        assertEquals("Wave 5 must spawn THE BRUTE", BossType.THE_BRUTE, engine.uiState.value.activeBoss?.type)
+
+        // Objective 1: Power Relay A (Armory) — also opens the Containment Lab door
+        moveTo(engine, -10f, 0f)
+        moveTo(engine, -16f, -1f)
+        interactAt(engine)
+        assertEquals(1, engine.uiState.value.objective.completed)
+        assertEquals(BossType.THE_BRUTE, engine.uiState.value.activeBoss?.type)
+
+        // Objective 2: Purge Lab Containment (inside the now-open lab)
+        moveTo(engine, -10f, 0f)
+        moveTo(engine, 0f, -6f)
+        moveTo(engine, 2.5f, -14f)
+        moveTo(engine, 0f, -17.5f)
+        interactAt(engine)
+        assertEquals(2, engine.uiState.value.objective.completed)
+        assertEquals(BossType.THE_BRUTE, engine.uiState.value.activeBoss?.type)
+
+        // Objective 3: Seal Extraction Airlock — completes while THE BRUTE lives.
+        // Open the airlock blast door first so the seal node is reachable.
+        moveTo(engine, 2.5f, -14f)
+        moveTo(engine, 0f, -6f)
+        moveTo(engine, 0f, 0f)
+        moveTo(engine, 12f, 0f)
+        moveTo(engine, 16f, 6f)
+        interactAt(engine)
+        moveTo(engine, 16.5f, 16.5f)
+        interactAt(engine)
+
+        val afterThird = engine.uiState.value
+        assertEquals(3, afterThird.objective.completed)
+        assertEquals(
+            "Ambush must be DEFERRED: active boss must not be silently replaced",
+            BossType.THE_BRUTE,
+            afterThird.activeBoss?.type
+        )
+        assertFalse("Extraction ambush must not be active while the wave boss lives", afterThird.isExtractionAmbush)
+        val creditsBeforeBossKill = afterThird.credits
+
+        // Fight THE BRUTE at range (RECRUIT: 675 HP, BRUTE bounty 1500 x 0.9 = 1350 CR)
+        engine.setFiring(true)
+        var ambushTriggered = false
+        var steps = 0
+        while (steps < 3600 && !ambushTriggered) {
+            val f = engine.currentRenderFrame
+            val boss = f.boss
+            if (boss != null && boss.type == BossType.THE_OVERLORD) {
+                ambushTriggered = true
+                break
+            }
+            if (boss != null) {
+                val dx = (boss.x - f.camX).toDouble()
+                val dz = (boss.z - f.camZ).toDouble()
+                val dist = kotlin.math.hypot(dx, dz)
+                val targetYaw = kotlin.math.atan2(dx, -dz)
+                var delta = targetYaw - f.yaw.toDouble()
+                while (delta > kotlin.math.PI) delta -= 2 * kotlin.math.PI
+                while (delta < -kotlin.math.PI) delta += 2 * kotlin.math.PI
+                engine.addLookDelta((delta / 1.05).toFloat(), 0f)
+                engine.setMoveInput(0f, if (dist < 4.0) 1f else 0f) // backpedal to stay out of slam range
+            }
+            engine.step(SimulationEngine.FIXED_DT)
+            steps++
+        }
+        engine.setFiring(false)
+        engine.setMoveInput(0f, 0f)
+
+        assertTrue("Defeating THE BRUTE must now trigger the deferred ambush", ambushTriggered)
+        val afterKill = engine.uiState.value
+        assertTrue(afterKill.isExtractionAmbush)
+        assertEquals(BossType.THE_OVERLORD, afterKill.activeBoss?.type)
+        assertTrue(
+            "Boss bounty must be banked before the ambush (before=$creditsBeforeBossKill now=${afterKill.credits})",
+            afterKill.credits >= creditsBeforeBossKill + 1350
+        )
+    }
+
+    @Test
+    fun propColliders_clearAllFacilityPoints_andReachable() {
+        val map = FacilityMap()
+        val colliders = map.propColliders()
+        assertTrue("expected specimen tank + console colliders", colliders.size >= 8)
+
+        fun insideAnyProp(x: Float, z: Float): Boolean = colliders.any { c ->
+            x >= c.minX && x <= c.maxX && z >= c.minZ && z <= c.maxZ
+        }
+        val namedPoints = linkedMapOf(
+            "playerSpawn" to (0f to 0f),
+            "relay_a" to (-16f to -1f),
+            "coolant" to (0f to -17.5f),
+            "seal" to (16.5f to 16.5f),
+            "resupply_atrium" to (7.2f to -5.8f),
+            "resupply_armory" to (-20f to 4.5f),
+            "resupply_med" to (19.5f to -4.5f)
+        )
+        for ((name, (x, z)) in namedPoints) {
+            assertFalse("$name inside a prop collider", insideAnyProp(x, z))
+        }
+        for (sp in map.enemySpawnPoints) {
+            assertFalse("spawn $sp inside a prop collider", insideAnyProp(sp.first, sp.second))
+        }
+
+        // Navigation: every spawn point, objective and resupply station must be
+        // reachable from player spawn with doors open and all props solid.
+        val grid = NavigationGrid()
+        val solids = map.activeSolidObstacles(includeBarricades = false)
+        for (door in map.doors) door.isOpen = true
+        grid.updateFlowField(0f, 0f, solids, doorStateHash = 1)
+        for ((name, (x, z)) in namedPoints) {
+            assertTrue("$name unreachable from player spawn", grid.isReachable(x, z))
+        }
+        for (sp in map.enemySpawnPoints) {
+            assertTrue("spawn $sp unreachable from player spawn", grid.isReachable(sp.first, sp.second))
+        }
+        // The new colliders themselves must block flow (not decorative data)
+        val tankCentre = colliders.first()
+        assertFalse("tank collider cell should be blocked", grid.isReachable((tankCentre.minX + tankCentre.maxX) / 2f, (tankCentre.minZ + tankCentre.maxZ) / 2f))
+    }
+
+    @Test
+    fun haptics_defaultsOn_andHeadlessEngineRunsClean() {
+        assertTrue("haptics must default on", GameSettings().hapticsEnabled)
+
+        val calls = mutableListOf<Int>()
+        val engine = SimulationEngine(audio = null)
+        engine.hapticFeedback = { calls.add(it) }
+        engine.startNewGame()
+        engine.step(0.05f)
+        engine.step(0.05f)
+        // Default hapticsEnabled=true: fire -> rate-limited HAPTIC_FIRE callback, no crash headless
+        assertTrue("expected haptic callback(s) on fire", calls.isNotEmpty())
+        assertTrue("fire haptic kind", calls.all { it == SimulationEngine.HAPTIC_FIRE })
+
+        // Disabled setting silences the callback entirely
+        engine.updateSettings(engine.uiState.value.settings.copy(hapticsEnabled = false))
+        calls.clear()
+        engine.step(0.05f)
+        assertTrue("haptics disabled must emit nothing", calls.isEmpty())
     }
 }

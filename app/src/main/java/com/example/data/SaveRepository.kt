@@ -40,9 +40,11 @@ class SaveRepository(private val context: Context) {
         val SHOW_TOUCH = booleanPreferencesKey("settings_touch")
         val TOUCH_OPACITY = floatPreferencesKey("settings_touch_opacity")
         val DIFFICULTY = stringPreferencesKey("settings_difficulty")
+        val HAPTICS = booleanPreferencesKey("settings_haptics")
     }
 
-    // Version 1 is a wave-start checkpoint, not a live combat snapshot.
+    // Checkpoints are wave-start restarts, never live combat snapshots. v1 = core fields only;
+    // v2 adds wing/loadout progress keys (all optional on read for backward compatibility).
     private fun slotVersionKey(slot: Int) = intPreferencesKey("save_${slot}_version")
 
     private fun slotExistsKey(slot: Int) = booleanPreferencesKey(if (slot == 1) "save_exists" else "save_${slot}_exists")
@@ -58,6 +60,26 @@ class SaveRepository(private val context: Context) {
     private fun slotTimeKey(slot: Int) = stringPreferencesKey(if (slot == 1) "save_timestamp" else "save_${slot}_timestamp")
     private fun slotDiffKey(slot: Int) = stringPreferencesKey("save_${slot}_difficulty")
     private fun slotKillsKey(slot: Int) = intPreferencesKey("save_${slot}_kills")
+
+    // --- Schema v2 progress keys (absent in legacy v1 saves; every reader defaults safely) ---
+    private fun slotGrenadesKey(slot: Int) = intPreferencesKey("save_${slot}_grenades")
+    private fun slotShieldKey(slot: Int) = intPreferencesKey("save_${slot}_shield")
+    private fun slotActiveSlotKey(slot: Int) = intPreferencesKey("save_${slot}_active_slot")
+    private fun slotPrimaryLevelKey(slot: Int) = intPreferencesKey("save_${slot}_primary_level")
+    private fun slotPrimaryMagKey(slot: Int) = intPreferencesKey("save_${slot}_primary_mag")
+    private fun slotPrimaryReserveKey(slot: Int) = intPreferencesKey("save_${slot}_primary_reserve")
+    private fun slotSecondaryLevelKey(slot: Int) = intPreferencesKey("save_${slot}_secondary_level")
+    private fun slotSecondaryMagKey(slot: Int) = intPreferencesKey("save_${slot}_secondary_mag")
+    private fun slotSecondaryReserveKey(slot: Int) = intPreferencesKey("save_${slot}_secondary_reserve")
+    private fun slotOwnedWeaponsKey(slot: Int) = stringPreferencesKey("save_${slot}_owned_weapons")
+    private fun slotDamageUpgradeKey(slot: Int) = intPreferencesKey("save_${slot}_damage_upgrade")
+    private fun slotReloadUpgradeKey(slot: Int) = intPreferencesKey("save_${slot}_reload_upgrade")
+    private fun slotMedicalKey(slot: Int) = stringPreferencesKey("save_${slot}_medical_purchases")
+    private fun slotOpenDoorsKey(slot: Int) = stringPreferencesKey("save_${slot}_open_doors")
+    private fun slotObjectivesKey(slot: Int) = stringPreferencesKey("save_${slot}_completed_objectives")
+    private fun slotBarricadesKey(slot: Int) = stringPreferencesKey("save_${slot}_barricade_hp")
+    private fun slotPendingAmbushKey(slot: Int) = booleanPreferencesKey("save_${slot}_pending_ambush")
+    private fun slotAmbushActiveKey(slot: Int) = booleanPreferencesKey("save_${slot}_ambush_active")
 
     suspend fun loadSettings(): GameSettings {
         val p = context.zombieSiegeStore.data.first()
@@ -77,7 +99,8 @@ class SaveRepository(private val context: Context) {
             controlMode = cm,
             showTouchHud = p[Keys.SHOW_TOUCH] ?: (cm == ControlMode.MOBILE_LANDSCAPE),
             touchOpacity = p[Keys.TOUCH_OPACITY] ?: 0.90f,
-            difficulty = diff
+            difficulty = diff,
+            hapticsEnabled = p[Keys.HAPTICS] ?: true
         )
     }
 
@@ -95,6 +118,7 @@ class SaveRepository(private val context: Context) {
             p[Keys.SHOW_TOUCH] = s.showTouchHud
             p[Keys.TOUCH_OPACITY] = s.touchOpacity
             p[Keys.DIFFICULTY] = s.difficulty.name
+            p[Keys.HAPTICS] = s.hapticsEnabled
         }
     }
 
@@ -175,44 +199,69 @@ class SaveRepository(private val context: Context) {
 
     suspend fun saveRunCheckpoint(
         slotId: Int,
-        wave: Int,
-        credits: Int,
-        hp: Int,
-        maxHp: Int,
-        primaryId: String,
-        secondaryId: String?,
-        medkits: Int,
-        traps: Int,
-        kills: Int,
-        difficulty: DifficultyLevel,
+        snapshot: CheckpointSnapshot,
         timestampLabel: String
     ): List<SavedRunSummary> {
         val safeSlot = slotId.coerceIn(1, 3)
+        val wave = snapshot.wave
+        val credits = snapshot.credits
+        val hp = snapshot.hp
+        val maxHp = snapshot.maxHp
+        val medkits = snapshot.medkits
+        val traps = snapshot.traps
+        val kills = snapshot.kills
         require(wave in 1..100_000 && credits >= 0 && maxHp in 1..100_000 && hp in 1..maxHp)
-        require(medkits >= 0 && traps >= 0 && kills >= 0)
-        require(primaryId in GameCatalog.weaponById && (secondaryId == null || secondaryId in GameCatalog.weaponById))
+        require(medkits >= 0 && traps >= 0 && kills >= 0 && snapshot.grenades >= 0)
+        require(snapshot.primaryWeapon.defId in GameCatalog.weaponById)
+        require(snapshot.secondaryWeapon == null || snapshot.secondaryWeapon.defId in GameCatalog.weaponById)
         val score = wave * 1000 + kills * 25 + credits
         context.zombieSiegeStore.edit { p ->
-            p[slotVersionKey(safeSlot)] = 1
+            p[slotVersionKey(safeSlot)] = 2
             p[slotExistsKey(safeSlot)] = true
             p[slotWaveKey(safeSlot)] = wave
             p[slotCreditsKey(safeSlot)] = credits
             p[slotHpKey(safeSlot)] = hp
             p[slotMaxHpKey(safeSlot)] = maxHp
-            p[slotPrimaryKey(safeSlot)] = primaryId
-            p[slotSecondaryKey(safeSlot)] = secondaryId ?: ""
+            p[slotPrimaryKey(safeSlot)] = snapshot.primaryWeapon.defId
+            p[slotSecondaryKey(safeSlot)] = snapshot.secondaryWeapon?.defId ?: ""
             p[slotMedkitsKey(safeSlot)] = medkits
             p[slotTrapsKey(safeSlot)] = traps
             p[slotScoreKey(safeSlot)] = score
             p[slotTimeKey(safeSlot)] = timestampLabel
-            p[slotDiffKey(safeSlot)] = difficulty.name
+            p[slotDiffKey(safeSlot)] = snapshot.difficulty.name
             p[slotKillsKey(safeSlot)] = kills
+            // --- v2 wing/loadout progress ---
+            p[slotGrenadesKey(safeSlot)] = snapshot.grenades
+            p[slotShieldKey(safeSlot)] = snapshot.shield.coerceAtLeast(0)
+            p[slotActiveSlotKey(safeSlot)] = if (snapshot.activeSlotIndex == 1) 1 else 0
+            p[slotPrimaryLevelKey(safeSlot)] = snapshot.primaryWeapon.level
+            p[slotPrimaryMagKey(safeSlot)] = snapshot.primaryWeapon.ammoInMag
+            p[slotPrimaryReserveKey(safeSlot)] = snapshot.primaryWeapon.reserveAmmo
+            snapshot.secondaryWeapon?.let { sec ->
+                p[slotSecondaryLevelKey(safeSlot)] = sec.level
+                p[slotSecondaryMagKey(safeSlot)] = sec.ammoInMag
+                p[slotSecondaryReserveKey(safeSlot)] = sec.reserveAmmo
+            }
+            p[slotOwnedWeaponsKey(safeSlot)] = snapshot.ownedWeapons
+                .filter { it.defId in GameCatalog.weaponById }
+                .joinToString(";") { "${it.defId}:${it.level}:${it.ammoInMag}:${it.reserveAmmo}" }
+            p[slotDamageUpgradeKey(safeSlot)] = snapshot.damageUpgradeLevel
+            p[slotReloadUpgradeKey(safeSlot)] = snapshot.reloadUpgradeLevel
+            p[slotMedicalKey(safeSlot)] = snapshot.medicalPurchases.entries
+                .filter { it.value > 0 }
+                .joinToString(",") { "${it.key.name}:${it.value}" }
+            p[slotOpenDoorsKey(safeSlot)] = snapshot.openDoorIds.joinToString(",")
+            p[slotObjectivesKey(safeSlot)] = snapshot.completedObjectiveIds.joinToString(",")
+            p[slotBarricadesKey(safeSlot)] = snapshot.barricadeHp.entries
+                .joinToString(",") { "${it.key}:${it.value.toInt().coerceAtLeast(0)}" }
+            p[slotPendingAmbushKey(safeSlot)] = snapshot.pendingExtractionAmbush
+            p[slotAmbushActiveKey(safeSlot)] = snapshot.extractionAmbushActive
         }
         return loadAllSavedRuns()
     }
 
     private fun isValidSlot(p: Preferences, slot: Int): Boolean {
-        if (p[slotExistsKey(slot)] != true || (p[slotVersionKey(slot)] ?: 0) !in 0..1) return false
+        if (p[slotExistsKey(slot)] != true || (p[slotVersionKey(slot)] ?: 0) !in 0..2) return false
         val wave = p[slotWaveKey(slot)] ?: return false
         val hp = p[slotHpKey(slot)] ?: return false
         val maxHp = p[slotMaxHpKey(slot)] ?: return false
@@ -249,14 +298,55 @@ class SaveRepository(private val context: Context) {
         return list
     }
 
+    /**
+     * All v2 fields carry legacy-safe defaults: a v1 save (no v2 keys present)
+     * deserializes to fresh wing state, level-1 full-ammo weapons and 2 grenades.
+     * Ammo fields use -1 = "not saved, use full magazine/reserve".
+     */
     data class SavedCheckpointData(
         val primaryId: String,
         val secondaryId: String?,
         val medkits: Int,
         val traps: Int,
         val kills: Int,
-        val difficulty: DifficultyLevel
+        val difficulty: DifficultyLevel,
+        val grenades: Int = 2,
+        val shield: Int = 0,
+        val activeSlotIndex: Int = 0,
+        val primaryLevel: Int = 1,
+        val primaryAmmoInMag: Int = -1,
+        val primaryReserveAmmo: Int = -1,
+        val secondaryLevel: Int = 1,
+        val secondaryAmmoInMag: Int = -1,
+        val secondaryReserveAmmo: Int = -1,
+        val ownedWeapons: List<WeaponState> = emptyList(),
+        val damageUpgradeLevel: Int = 1,
+        val reloadUpgradeLevel: Int = 1,
+        val medicalPurchases: Map<MedicalItemType, Int> = emptyMap(),
+        val openDoorIds: Set<String> = emptySet(),
+        val completedObjectiveIds: Set<String> = emptySet(),
+        val barricadeHp: Map<String, Float> = emptyMap(),
+        val pendingExtractionAmbush: Boolean = false,
+        val extractionAmbushActive: Boolean = false
     )
+
+    private fun parseIdSet(raw: String?): Set<String> =
+        raw?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() && it.length <= 48 }?.toSet() ?: emptySet()
+
+    private fun parseOwnedWeapons(raw: String?): List<WeaponState> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val out = mutableListOf<WeaponState>()
+        for (entry in raw.split(";")) {
+            val parts = entry.split(":")
+            if (parts.size != 4) continue
+            val def = GameCatalog.weaponById[parts[0].trim()] ?: continue
+            val level = parts[1].trim().toIntOrNull()?.coerceIn(1, 5) ?: continue
+            val mag = parts[2].trim().toIntOrNull()?.coerceIn(0, def.magSize) ?: continue
+            val reserve = parts[3].trim().toIntOrNull()?.coerceIn(0, def.maxReserve) ?: continue
+            if (out.none { it.defId == def.id }) out.add(WeaponState(def.id, level, mag, reserve))
+        }
+        return out
+    }
 
     suspend fun loadCheckpointData(slotId: Int): SavedCheckpointData? {
         val s = slotId.coerceIn(1, 3)
@@ -271,7 +361,54 @@ class SaveRepository(private val context: Context) {
         val score = p[slotScoreKey(s)] ?: 0
         val kills = p[slotKillsKey(s)] ?: ((score - wave * 1000 - credits) / 25).coerceAtLeast(0)
         val diff = DifficultyLevel.entries.firstOrNull { it.name == p[slotDiffKey(s)] } ?: DifficultyLevel.OPERATIVE
-        return SavedCheckpointData(pri, sec, meds, traps, kills, diff)
+        val medical = mutableMapOf<MedicalItemType, Int>()
+        p[slotMedicalKey(s)]?.split(",")?.forEach { entry ->
+            val parts = entry.split(":")
+            if (parts.size == 2) {
+                val type = MedicalItemType.entries.firstOrNull { it.name == parts[0].trim() }
+                val count = parts[1].trim().toIntOrNull()
+                if (type != null && count != null && count > 0) {
+                    medical[type] = count.coerceAtMost(type.maxPurchases)
+                }
+            }
+        }
+        val barricades = mutableMapOf<String, Float>()
+        p[slotBarricadesKey(s)]?.split(",")?.forEach { entry ->
+            val parts = entry.split(":")
+            if (parts.size == 2) {
+                val id = parts[0].trim()
+                val hp = parts[1].trim().toFloatOrNull()
+                if (id.isNotEmpty() && id.length <= 48 && hp != null && hp >= 0f) {
+                    barricades[id] = hp.coerceAtMost(1500f)
+                }
+            }
+        }
+        return SavedCheckpointData(
+            primaryId = pri,
+            secondaryId = sec,
+            medkits = meds,
+            traps = traps,
+            kills = kills,
+            difficulty = diff,
+            grenades = (p[slotGrenadesKey(s)] ?: 2).coerceAtLeast(0),
+            shield = (p[slotShieldKey(s)] ?: 0).coerceAtLeast(0),
+            activeSlotIndex = if ((p[slotActiveSlotKey(s)] ?: 0) == 1) 1 else 0,
+            primaryLevel = (p[slotPrimaryLevelKey(s)] ?: 1).coerceIn(1, 5),
+            primaryAmmoInMag = p[slotPrimaryMagKey(s)] ?: -1,
+            primaryReserveAmmo = p[slotPrimaryReserveKey(s)] ?: -1,
+            secondaryLevel = (p[slotSecondaryLevelKey(s)] ?: 1).coerceIn(1, 5),
+            secondaryAmmoInMag = p[slotSecondaryMagKey(s)] ?: -1,
+            secondaryReserveAmmo = p[slotSecondaryReserveKey(s)] ?: -1,
+            ownedWeapons = parseOwnedWeapons(p[slotOwnedWeaponsKey(s)]),
+            damageUpgradeLevel = (p[slotDamageUpgradeKey(s)] ?: 1).coerceIn(1, 5),
+            reloadUpgradeLevel = (p[slotReloadUpgradeKey(s)] ?: 1).coerceIn(1, 4),
+            medicalPurchases = medical,
+            openDoorIds = parseIdSet(p[slotOpenDoorsKey(s)]),
+            completedObjectiveIds = parseIdSet(p[slotObjectivesKey(s)]),
+            barricadeHp = barricades,
+            pendingExtractionAmbush = p[slotPendingAmbushKey(s)] ?: false,
+            extractionAmbushActive = p[slotAmbushActiveKey(s)] ?: false
+        )
     }
 
     suspend fun loadSavedWeaponIds(slotId: Int): Pair<String, String?> {
@@ -311,6 +448,24 @@ class SaveRepository(private val context: Context) {
             p.remove(slotTimeKey(s))
             p.remove(slotDiffKey(s))
             p.remove(slotKillsKey(s))
+            p.remove(slotGrenadesKey(s))
+            p.remove(slotShieldKey(s))
+            p.remove(slotActiveSlotKey(s))
+            p.remove(slotPrimaryLevelKey(s))
+            p.remove(slotPrimaryMagKey(s))
+            p.remove(slotPrimaryReserveKey(s))
+            p.remove(slotSecondaryLevelKey(s))
+            p.remove(slotSecondaryMagKey(s))
+            p.remove(slotSecondaryReserveKey(s))
+            p.remove(slotOwnedWeaponsKey(s))
+            p.remove(slotDamageUpgradeKey(s))
+            p.remove(slotReloadUpgradeKey(s))
+            p.remove(slotMedicalKey(s))
+            p.remove(slotOpenDoorsKey(s))
+            p.remove(slotObjectivesKey(s))
+            p.remove(slotBarricadesKey(s))
+            p.remove(slotPendingAmbushKey(s))
+            p.remove(slotAmbushActiveKey(s))
         }
         return loadAllSavedRuns()
     }
