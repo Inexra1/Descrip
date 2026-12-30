@@ -1111,7 +1111,7 @@ fun GameplayHudScreen(
                                                     // If THIS scope is being cancelled (node leaving composition),
                                                     // propagate; otherwise reset tracking and keep listening
                                                     // instead of dying silently with a stale pressed state.
-                                                    if (!isActive) throw e
+                                                    if (!coroutineContext.isActive) throw e
                                                     trackedPointerId = null
                                                     prevPos = null
                                                     if (firePressed) {
