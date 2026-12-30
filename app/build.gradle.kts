@@ -17,22 +17,30 @@ android {
         versionName = "1.4.2"
     }
 
+    // Supply all four values via environment or untracked ~/.gradle/gradle.properties.
+    val releaseStore = providers.gradleProperty("releaseStoreFile").orElse(providers.environmentVariable("ZOMBIE_RELEASE_STORE_FILE"))
+    val releaseStorePassword = providers.gradleProperty("releaseStorePassword").orElse(providers.environmentVariable("ZOMBIE_RELEASE_STORE_PASSWORD"))
+    val releaseKeyAlias = providers.gradleProperty("releaseKeyAlias").orElse(providers.environmentVariable("ZOMBIE_RELEASE_KEY_ALIAS"))
+    val releaseKeyPassword = providers.gradleProperty("releaseKeyPassword").orElse(providers.environmentVariable("ZOMBIE_RELEASE_KEY_PASSWORD"))
+    val hasReleaseSigning = listOf(releaseStore, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+        .all { it.orNull?.isNotBlank() == true }
+
     signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        if (hasReleaseSigning) {
+            create("distribution") {
+                storeFile = file(releaseStore.get())
+                storePassword = releaseStorePassword.get()
+                keyAlias = releaseKeyAlias.get()
+                keyPassword = releaseKeyPassword.get()
+            }
         }
     }
 
     buildTypes {
-        debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
-        }
+        debug { /* Android Gradle Plugin's standard debug keystore */ }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debugConfig")
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("distribution")
         }
     }
 

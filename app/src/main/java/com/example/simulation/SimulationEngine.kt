@@ -529,6 +529,13 @@ class SimulationEngine(
 
     fun saveCheckpointNow(slotId: Int = 1) {
         synchronized(lock) {
+            // A checkpoint resumes at the start of a wave, not in the middle of combat.
+            // Reject mid-wave snapshots rather than silently losing enemies/objectives.
+            if (screen != AppScreen.WAVE_TRANSITION) {
+                showToast("CHECKPOINT AVAILABLE BETWEEN WAVES")
+                emitSnapshot()
+                return
+            }
             val safeSlot = slotId.coerceIn(1, 3)
             onSaveRequested?.invoke(
                 safeSlot, wave, credits, hp.toInt(), maxHp.toInt(),

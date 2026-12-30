@@ -42,6 +42,9 @@ class SaveRepository(private val context: Context) {
         val DIFFICULTY = stringPreferencesKey("settings_difficulty")
     }
 
+    // Version 1 is a wave-start checkpoint, not a live combat snapshot.
+    private fun slotVersionKey(slot: Int) = intPreferencesKey("save_${slot}_version")
+
     private fun slotExistsKey(slot: Int) = booleanPreferencesKey(if (slot == 1) "save_exists" else "save_${slot}_exists")
     private fun slotWaveKey(slot: Int) = intPreferencesKey(if (slot == 1) "save_wave" else "save_${slot}_wave")
     private fun slotCreditsKey(slot: Int) = intPreferencesKey(if (slot == 1) "save_credits" else "save_${slot}_credits")
@@ -185,8 +188,12 @@ class SaveRepository(private val context: Context) {
         timestampLabel: String
     ): List<SavedRunSummary> {
         val safeSlot = slotId.coerceIn(1, 3)
+        require(wave in 1..100_000 && credits >= 0 && maxHp in 1..100_000 && hp in 1..maxHp)
+        require(medkits >= 0 && traps >= 0 && kills >= 0)
+        require(primaryId in GameCatalog.weaponById && (secondaryId == null || secondaryId in GameCatalog.weaponById))
         val score = wave * 1000 + kills * 25 + credits
         context.zombieSiegeStore.edit { p ->
+            p[slotVersionKey(safeSlot)] = 1
             p[slotExistsKey(safeSlot)] = true
             p[slotWaveKey(safeSlot)] = wave
             p[slotCreditsKey(safeSlot)] = credits
@@ -204,11 +211,26 @@ class SaveRepository(private val context: Context) {
         return loadAllSavedRuns()
     }
 
+    private fun isValidSlot(p: Preferences, slot: Int): Boolean {
+        if (p[slotExistsKey(slot)] != true || (p[slotVersionKey(slot)] ?: 0) !in 0..1) return false
+        val wave = p[slotWaveKey(slot)] ?: return false
+        val hp = p[slotHpKey(slot)] ?: return false
+        val maxHp = p[slotMaxHpKey(slot)] ?: return false
+        val primary = p[slotPrimaryKey(slot)] ?: return false
+        val secondary = p[slotSecondaryKey(slot)]?.takeIf { it.isNotBlank() }
+        return wave in 1..100_000 && hp in 1..maxHp && maxHp in 1..100_000 &&
+            (p[slotCreditsKey(slot)] ?: -1) >= 0 && primary in GameCatalog.weaponById &&
+            (secondary == null || secondary in GameCatalog.weaponById) &&
+            (p[slotMedkitsKey(slot)] ?: 2) >= 0 && (p[slotTrapsKey(slot)] ?: 1) >= 0 &&
+            (p[slotKillsKey(slot)] ?: 0) >= 0 &&
+            (p[slotDiffKey(slot)] == null || DifficultyLevel.entries.any { it.name == p[slotDiffKey(slot)] })
+    }
+
     suspend fun loadAllSavedRuns(): List<SavedRunSummary> {
         val p = context.zombieSiegeStore.data.first()
         val list = mutableListOf<SavedRunSummary>()
         for (slot in 1..3) {
-            if (p[slotExistsKey(slot)] == true) {
+            if (isValidSlot(p, slot)) {
                 val pid = p[slotPrimaryKey(slot)] ?: "mk18"
                 list.add(
                     SavedRunSummary(
@@ -239,7 +261,7 @@ class SaveRepository(private val context: Context) {
     suspend fun loadCheckpointData(slotId: Int): SavedCheckpointData? {
         val s = slotId.coerceIn(1, 3)
         val p = context.zombieSiegeStore.data.first()
-        if (p[slotExistsKey(s)] != true) return null
+        if (!isValidSlot(p, s)) return null
         val pri = p[slotPrimaryKey(s)] ?: "mk18"
         val sec = p[slotSecondaryKey(s)]?.takeIf { it.isNotBlank() }
         val meds = p[slotMedkitsKey(s)] ?: 2
@@ -275,6 +297,7 @@ class SaveRepository(private val context: Context) {
     suspend fun deleteSaveSlot(slotId: Int): List<SavedRunSummary> {
         val s = slotId.coerceIn(1, 3)
         context.zombieSiegeStore.edit { p ->
+            p.remove(slotVersionKey(s))
             p.remove(slotExistsKey(s))
             p.remove(slotWaveKey(s))
             p.remove(slotCreditsKey(s))

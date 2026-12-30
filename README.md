@@ -1,6 +1,6 @@
 # Zombie Siege — Android 3D Survival Game
 
-A landscape tactical 3D zombie-survival game built natively with **Kotlin, Jetpack Compose, Material 3, and OpenGL ES 2.0/3.0**, styled faithfully after the *ZOMBIE SIEGE* Stitch tactical UI system (`Archivo`, `Recursive`, and `Source Code Pro` bundled locally).
+A landscape tactical 3D zombie-survival game built natively with **Kotlin, Jetpack Compose, Material 3, and OpenGL ES 2.0**, styled faithfully after the *ZOMBIE SIEGE* Stitch tactical UI system (`Archivo`, `Recursive`, and `Source Code Pro` bundled locally).
 
 ## Features
 - **Live 3D Sector-04 Research Facility** with 6 connected wings (Main Atrium, Containment Lab, Armory Bay, Medical Corridor, Reactor Wing, Extraction Airlock), locked blast doors, destructible/repairable barricades, resupply crates, and 3 interactive environmental objectives.
@@ -15,3 +15,17 @@ A landscape tactical 3D zombie-survival game built natively with **Kotlin, Jetpa
 ## Controls
 - **Touch (Landscape):** Left virtual thumbstick to move, drag right side to aim, circular FIRE button, Reload, Swap, Sprint, Medkit `[4]`, Shock Trap `[5]`, Interact `[E]`.
 - **Keyboard (optional):** `WASD`/Arrows, `Shift` sprint, `Space`/`F` fire, `R` reload, `Q` swap, `E` interact, `4` medkit, `5` trap, `ESC`/`P` pause.
+
+## Builds and checkpoint limitations
+Debug uses the Android Gradle Plugin default debug key. Release is unsigned unless all four
+`ZOMBIE_RELEASE_STORE_FILE`, `ZOMBIE_RELEASE_STORE_PASSWORD`,
+`ZOMBIE_RELEASE_KEY_ALIAS`, and `ZOMBIE_RELEASE_KEY_PASSWORD` are supplied
+(or the equivalent `releaseStoreFile`, `releaseStorePassword`, `releaseKeyAlias`,
+`releaseKeyPassword` in untracked local Gradle properties). Sign an artifact before distribution.
+Never check signing material into Git.
+
+Checkpoints restart at the beginning of the saved wave. They preserve wave, HP,
+credits, equipped weapons, supplies, kills and difficulty, **not** live enemies,
+opened doors, objectives, deployed defenses, ammo, boss HP or position.
+Do not use them as exact mid-combat snapshots. The FPS setting currently affects
+simulation delta clamping, not display refresh rate; GLSurfaceView follows display pacing.

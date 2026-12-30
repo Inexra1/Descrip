@@ -161,29 +161,16 @@ class GlGameRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        // GLSurfaceView's continuous mode is display-vsynced; never stall the GL thread.
+        // Menus and pause switch to WHEN_DIRTY in MainActivity.
         val targetFps = engine.uiState.value.settings.targetFps.coerceIn(30, 120)
-        val nowBeforePace = System.nanoTime()
-        if (lastFrameNs > 0L) {
-            val minFrameNs = 1_000_000_000L / targetFps
-            val elapsedNs = nowBeforePace - lastFrameNs
-            if (elapsedNs < minFrameNs) {
-                val sleepMs = (minFrameNs - elapsedNs) / 1_000_000L
-                if (sleepMs > 0L) {
-                    try {
-                        Thread.sleep(sleepMs)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                    }
-                }
-            }
-        }
-
         val now = System.nanoTime()
         val rawDt = (now - lastFrameNs) / 1_000_000_000f
         val maxDt = if (targetFps <= 60) 0.05f else 0.033f
         val dt = if (rawDt > 0.25f) 0.016f else rawDt.coerceIn(0f, maxDt)
         lastFrameNs = now
 
+        if (program == 0) return
         engine.step(dt)
 
         val f = engine.currentRenderFrame
