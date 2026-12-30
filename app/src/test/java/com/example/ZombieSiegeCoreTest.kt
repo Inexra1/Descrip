@@ -1028,7 +1028,7 @@ class ZombieSiegeCoreTest {
             assertFalse("$name inside a prop collider", insideAnyProp(x, z))
         }
         for (sp in map.enemySpawnPoints) {
-            assertFalse("spawn $sp inside a prop collider", insideAnyProp(sp.first, sp.second))
+            assertFalse("spawn $sp inside a prop collider", insideAnyProp(sp.x, sp.z))
         }
 
         // Navigation: every spawn point, objective and resupply station must be
@@ -1041,7 +1041,7 @@ class ZombieSiegeCoreTest {
             assertTrue("$name unreachable from player spawn", grid.isReachable(x, z))
         }
         for (sp in map.enemySpawnPoints) {
-            assertTrue("spawn $sp unreachable from player spawn", grid.isReachable(sp.first, sp.second))
+            assertTrue("spawn $sp unreachable from player spawn", grid.isReachable(sp.x, sp.z))
         }
         // The new colliders themselves must block flow (not decorative data)
         val tankCentre = colliders.first()
