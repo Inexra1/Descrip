@@ -6,7 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.PointerCancelException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -1104,9 +1105,13 @@ fun GameplayHudScreen(
                                                     // Initial pass: claim the pointer before the full-screen look pad's
                                                     // Main-pass drag detector can arbitrate or cancel it mid-hold.
                                                     awaitPointerEvent(PointerEventPass.Initial)
-                                                } catch (e: PointerCancelException) {
-                                                    // Stream cancelled: stop firing and keep listening instead of
-                                                    // dying silently with a stale pressed state.
+                                                } catch (e: CancellationException) {
+                                                    // Pointer stream cancelled (Compose's PointerCancelException
+                                                    // is internal; CancellationException is its public supertype).
+                                                    // If THIS scope is being cancelled (node leaving composition),
+                                                    // propagate; otherwise reset tracking and keep listening
+                                                    // instead of dying silently with a stale pressed state.
+                                                    if (!isActive) throw e
                                                     trackedPointerId = null
                                                     prevPos = null
                                                     if (firePressed) {
