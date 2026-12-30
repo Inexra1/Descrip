@@ -1138,10 +1138,14 @@ class ZombieSiegeCoreTest {
             val engine = SimulationEngine(audio = null)
             engine.updateSettings(GameSettings(difficulty = DifficultyLevel.RECRUIT))
             engine.startNewGame()
+            val startFrame = engine.currentRenderFrame // player spawns at (0, 2.5)
             engine.setMoveInput(inputX, inputZ)
             repeat(steps) { engine.step(SimulationEngine.FIXED_DT) }
             val f = engine.currentRenderFrame
-            return kotlin.math.hypot(f.camX.toDouble(), f.camZ.toDouble())
+            return kotlin.math.hypot(
+                (f.camX - startFrame.camX).toDouble(),
+                (f.camZ - startFrame.camZ).toDouble()
+            )
         }
         val straight = drivenDistance(0f, -1f)
         val diagonal = drivenDistance(1f, -1f) // raw magnitude sqrt(2) — must clamp to 1
@@ -1155,20 +1159,21 @@ class ZombieSiegeCoreTest {
         val engine = SimulationEngine(audio = null)
         engine.updateSettings(GameSettings(difficulty = DifficultyLevel.RECRUIT))
         engine.startNewGame()
+        val spawn = engine.currentRenderFrame
         // Sub-deadzone stick noise (magnitude ~0.071 < 0.08) must not move the player
         engine.setMoveInput(0.05f, -0.05f)
         repeat(60) { engine.step(SimulationEngine.FIXED_DT) }
         val idle = engine.currentRenderFrame
         assertTrue(
             "deadzone input must not drift (camX=${idle.camX}, camZ=${idle.camZ})",
-            kotlin.math.abs(idle.camX) < 0.001f && kotlin.math.abs(idle.camZ) < 0.001f
+            kotlin.math.abs(idle.camX - spawn.camX) < 0.001f && kotlin.math.abs(idle.camZ - spawn.camZ) < 0.001f
         )
         // Clearly intentional input still moves at proportional speed
         engine.setMoveInput(0.5f, 0f)
         repeat(60) { engine.step(SimulationEngine.FIXED_DT) }
         assertTrue(
             "above-deadzone input must move (camX=${engine.currentRenderFrame.camX})",
-            engine.currentRenderFrame.camX > 0.3f
+            engine.currentRenderFrame.camX - spawn.camX > 0.3f
         )
     }
 
@@ -1178,6 +1183,7 @@ class ZombieSiegeCoreTest {
             val engine = SimulationEngine(audio = null)
             engine.updateSettings(GameSettings(difficulty = DifficultyLevel.RECRUIT))
             engine.startNewGame()
+            val spawn = engine.currentRenderFrame
             if (targetYawRad != 0f) {
                 // addLookDelta scales by aimSensitivity — compensate so the yaw lands on target
                 engine.addLookDelta(targetYawRad / engine.uiState.value.settings.aimSensitivity, 0f)
@@ -1185,24 +1191,24 @@ class ZombieSiegeCoreTest {
             engine.setMoveInput(inputX, inputZ)
             repeat(steps) { engine.step(SimulationEngine.FIXED_DT) }
             val f = engine.currentRenderFrame
-            return f.camX to f.camZ
+            return (f.camX - spawn.camX) to (f.camZ - spawn.camZ)
         }
-        // yaw = 0: forward is -Z (north), right is +X (east)
+        // yaw = 0: forward is -Z (north), right is +X (east); values are spawn-relative
         val (fwdX, fwdZ) = driven(0f, -1f)
-        assertTrue("forward (0,-1) must go -Z (fwdZ=$fwdZ)", fwdZ < -0.5f)
-        assertTrue("forward must not strafe (fwdX=$fwdX)", kotlin.math.abs(fwdX) < 0.05f)
+        assertTrue("forward (0,-1) must go -Z (dz=$fwdZ)", fwdZ < -0.5f)
+        assertTrue("forward must not strafe (dx=$fwdX)", kotlin.math.abs(fwdX) < 0.05f)
         val (rightX, rightZ) = driven(1f, 0f)
-        assertTrue("strafe right (1,0) must go +X (rightX=$rightX)", rightX > 0.5f)
-        assertTrue("strafe right must not drift Z (rightZ=$rightZ)", kotlin.math.abs(rightZ) < 0.05f)
+        assertTrue("strafe right (1,0) must go +X (dx=$rightX)", rightX > 0.5f)
+        assertTrue("strafe right must not drift Z (dz=$rightZ)", kotlin.math.abs(rightZ) < 0.05f)
         val (backX, backZ) = driven(0f, 1f)
-        assertTrue("backward (0,1) must go +Z (backZ=$backZ)", backZ > 0.5f)
+        assertTrue("backward (0,1) must go +Z (dz=$backZ)", backZ > 0.5f)
         val (leftX, leftZ) = driven(-1f, 0f)
-        assertTrue("strafe left (-1,0) must go -X (leftX=$leftX)", leftX < -0.5f)
+        assertTrue("strafe left (-1,0) must go -X (dx=$leftX)", leftX < -0.5f)
 
         // yaw ~ +90deg (turned east): forward input must now travel +X dominantly
         val (rotX, rotZ) = driven(0f, -1f, targetYawRad = 1.5708f)
         assertTrue(
-            "after +90deg yaw, forward must go +X (rotX=$rotX, rotZ=$rotZ)",
+            "after +90deg yaw, forward must go +X (dx=$rotX, dz=$rotZ)",
             rotX > 0.5f && kotlin.math.abs(rotX) > kotlin.math.abs(rotZ)
         )
     }
