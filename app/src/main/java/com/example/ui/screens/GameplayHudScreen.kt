@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1111,7 +1112,7 @@ fun GameplayHudScreen(
                                                     // If THIS scope is being cancelled (node leaving composition),
                                                     // propagate; otherwise reset tracking and keep listening
                                                     // instead of dying silently with a stale pressed state.
-                                                    if (!coroutineContext.isActive) throw e
+                                                    if (!currentCoroutineContext().isActive) throw e
                                                     trackedPointerId = null
                                                     prevPos = null
                                                     if (firePressed) {
