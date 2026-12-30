@@ -1024,7 +1024,8 @@ class ZombieSiegeCoreTest {
             "resupply_armory" to (-20f to 4.5f),
             "resupply_med" to (19.5f to -4.5f)
         )
-        for ((name, (x, z)) in namedPoints) {
+        for ((name, point) in namedPoints) {
+            val (x, z) = point
             assertFalse("$name inside a prop collider", insideAnyProp(x, z))
         }
         for (sp in map.enemySpawnPoints) {
@@ -1037,7 +1038,8 @@ class ZombieSiegeCoreTest {
         val solids = map.activeSolidObstacles(includeBarricades = false)
         for (door in map.doors) door.isOpen = true
         grid.updateFlowField(0f, 0f, solids, doorStateHash = 1)
-        for ((name, (x, z)) in namedPoints) {
+        for ((name, point) in namedPoints) {
+            val (x, z) = point
             assertTrue("$name unreachable from player spawn", grid.isReachable(x, z))
         }
         for (sp in map.enemySpawnPoints) {
