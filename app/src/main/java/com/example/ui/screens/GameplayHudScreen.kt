@@ -5,7 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -129,17 +130,71 @@ fun GameplayHudScreen(
     val weaponDef = GameCatalog.getWeapon(activeWeapon.defId)
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Right-side full-area touch look pad (behind HUD buttons)
+        // Right-half touch look pad (behind HUD buttons): strict per-pointer-ID tracking
+        // in the Initial pass. Consumes only once a drag is confirmed, so taps on HUD
+        // buttons above it are never stolen and FIRE-button pointers are never aim-stolen.
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .fillMaxWidth(0.5f)
                 .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        onLookDelta(dragAmount.x * 0.0042f, -dragAmount.y * 0.0032f)
+                    awaitPointerEventScope {
+                        var trackedId: PointerId? = null
+                        var prevPos: Offset? = null
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = if (trackedId != null) {
+                                    event.changes.firstOrNull { it.id == trackedId }
+                                } else {
+                                    event.changes.firstOrNull { it.pressed && !it.isConsumed }
+                                }
+                                if (change == null) continue
+                                if (!change.pressed) {
+                                    trackedId = null
+                                    prevPos = null
+                                    continue
+                                }
+                                if (trackedId == null) {
+                                    trackedId = change.id
+                                    prevPos = change.position
+                                    continue
+                                }
+                                val prev = prevPos ?: change.position
+                                val dx = change.position.x - prev.x
+                                val dy = change.position.y - prev.y
+                                prevPos = change.position
+                                if (change.isConsumed) {
+                                    // Owned by a HUD button (e.g. FIRE): drop tracking, never aim-steal.
+                                    trackedId = null
+                                    prevPos = null
+                                    continue
+                                }
+                                if (dx != 0f || dy != 0f) {
+                                    change.consume()
+                                    onLookDelta(dx * 0.0042f, -dy * 0.0032f)
+                                }
+                            }
+                        } finally {
+                            trackedId = null
+                            prevPos = null
+                        }
                     }
                 }
         )
+
+        // Left-half floating move joystick zone (behind HUD buttons/vitals panel):
+        // wherever the left thumb lands becomes the joystick center.
+        if (state.settings.showTouchHud) {
+            FloatingMoveJoystick(
+                onMove = onMove,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .fillMaxWidth(0.5f)
+            )
+        }
 
         // Damage vignette flash
         if (state.damageFlashAlpha > 0.02f) {
@@ -742,7 +797,7 @@ fun GameplayHudScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(SurfaceLowest.copy(alpha = 0.85f))
-                                .border(1.dp, OutlineVariant, RoundedCornerShape(4.dp))
+                                .border(1.5.dp, Outline.copy(alpha = 0.8f), RoundedCornerShape(4.dp))
                                 .testTag("hud_toggle_touch")
                         ) {
                             Icon(Icons.Filled.Smartphone, contentDescription = "Toggle Touch HUD", tint = MutedSteel)
@@ -752,7 +807,7 @@ fun GameplayHudScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(SurfaceLowest.copy(alpha = 0.9f))
-                                .border(1.dp, Secondary.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                .border(1.5.dp, Secondary.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
                                 .testTag("hud_pause_button")
                         ) {
                             Icon(Icons.Filled.Pause, contentDescription = "Pause", tint = Secondary)
@@ -798,12 +853,6 @@ fun GameplayHudScreen(
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (state.settings.showTouchHud) {
-                        Box(modifier = Modifier.graphicsLayer { alpha = state.settings.touchOpacity }) {
-                            VirtualMoveJoystick(onMove = onMove)
-                        }
-                    }
-
                     TacticalPanel(
                         containerColor = SurfaceLowest.copy(alpha = 0.86f),
                         padding = PaddingValues(10.dp),
@@ -955,7 +1004,7 @@ fun GameplayHudScreen(
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val canReload = state.isReloading || (activeWeapon.ammoInMag < weaponDef.magSize && activeWeapon.reserveAmmo > 0)
                             QuickSlotButton(
                                 label = if (state.isReloading) "SYNC" else "RELOAD",
@@ -1003,8 +1052,8 @@ fun GameplayHudScreen(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(if (state.meleeReady) SurfaceLow.copy(alpha = 0.88f) else SurfaceLowest.copy(alpha = 0.55f))
-                                        .border(1.dp, if (state.meleeReady) Secondary else OutlineVariant.copy(alpha = 0.5f), CircleShape)
+                                        .background(if (state.meleeReady) SurfaceLowest.copy(alpha = 0.8f) else SurfaceLowest.copy(alpha = 0.5f))
+                                        .border(1.5.dp, if (state.meleeReady) Secondary else OutlineVariant.copy(alpha = 0.55f), CircleShape)
                                         .clickable(enabled = state.meleeReady, onClick = onMelee)
                                         .testTag("hud_melee_button"),
                                     contentAlignment = Alignment.Center
@@ -1023,11 +1072,11 @@ fun GameplayHudScreen(
                                         .background(
                                             when {
                                                 state.isDashing -> Color(0xFF42E6FF).copy(alpha = 0.4f)
-                                                state.dashReady -> SurfaceLow.copy(alpha = 0.88f)
+                                                state.dashReady -> SurfaceLowest.copy(alpha = 0.8f)
                                                 else -> SurfaceLowest.copy(alpha = 0.55f)
                                             }
                                         )
-                                        .border(1.dp, if (state.dashReady || state.isDashing) Color(0xFF42E6FF) else OutlineVariant.copy(alpha = 0.5f), CircleShape)
+                                        .border(1.5.dp, if (state.dashReady || state.isDashing) Color(0xFF42E6FF) else OutlineVariant.copy(alpha = 0.55f), CircleShape)
                                         .clickable(enabled = state.dashReady, onClick = onDash)
                                         .testTag("hud_dash_button"),
                                     contentAlignment = Alignment.Center
@@ -1050,8 +1099,8 @@ fun GameplayHudScreen(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(if (state.isAds) SecondaryContainer.copy(alpha = 0.45f) else SurfaceLow.copy(alpha = 0.85f))
-                                        .border(1.5.dp, if (state.isAds) Secondary else OutlineVariant, CircleShape)
+                                        .background(if (state.isAds) SecondaryContainer.copy(alpha = 0.55f) else SurfaceLowest.copy(alpha = 0.78f))
+                                        .border(1.5.dp, if (state.isAds) Secondary else Outline.copy(alpha = 0.8f), CircleShape)
                                         .clickable { onAdsToggle() }
                                         .testTag("hud_ads_button"),
                                     contentAlignment = Alignment.Center
@@ -1067,8 +1116,8 @@ fun GameplayHudScreen(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(if (state.isSprinting && !state.isAds) Tertiary.copy(alpha = 0.35f) else SurfaceLow.copy(alpha = 0.85f))
-                                        .border(1.dp, if (state.isSprinting && !state.isAds) Tertiary else OutlineVariant, CircleShape)
+                                        .background(if (state.isSprinting && !state.isAds) Tertiary.copy(alpha = 0.4f) else SurfaceLowest.copy(alpha = 0.78f))
+                                        .border(1.5.dp, if (state.isSprinting && !state.isAds) Tertiary else Outline.copy(alpha = 0.8f), CircleShape)
                                         .clickable { onSprintChanged(!state.isSprinting) }
                                         .testTag("hud_sprint_button"),
                                     contentAlignment = Alignment.Center
@@ -1093,7 +1142,7 @@ fun GameplayHudScreen(
                                     }
                                     .clip(CircleShape)
                                     .background(if (firePressed) Primary.copy(alpha = 0.92f) else PrimaryContainer.copy(alpha = 0.88f))
-                                    .border(2.dp, if (firePressed) Color(0xFFFFD54F) else Primary.copy(alpha = 0.85f), CircleShape)
+                                    .border(2.5.dp, if (firePressed) Color(0xFFFFD54F) else Primary.copy(alpha = 0.95f), CircleShape)
                                     .pointerInput(Unit) {
                                         awaitPointerEventScope {
                                             var trackedPointerId: PointerId? = null
@@ -1158,8 +1207,8 @@ fun GameplayHudScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(Icons.Filled.MyLocation, contentDescription = "Fire", tint = OnBgDark, modifier = Modifier.size(26.dp))
-                                    Text("FIRE", fontFamily = ArchivoFamily, fontWeight = FontWeight.Bold, fontSize = 10.sp, color = OnBgDark)
+                                    Icon(Icons.Filled.MyLocation, contentDescription = "Fire", tint = OnBgDark, modifier = Modifier.size(28.dp))
+                                    Text("FIRE", fontFamily = ArchivoFamily, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = OnBgDark)
                                 }
                             }
                         }
@@ -1171,54 +1220,104 @@ fun GameplayHudScreen(
 }
 
 @Composable
-private fun VirtualMoveJoystick(onMove: (Float, Float) -> Unit) {
-    var knobOffset by remember { mutableStateOf(Offset.Zero) }
+private fun FloatingMoveJoystick(onMove: (Float, Float) -> Unit, modifier: Modifier = Modifier) {
+    var joyActive by remember { mutableStateOf(false) }
+    var center by remember { mutableStateOf(Offset.Zero) }
+    var knob by remember { mutableStateOf(Offset.Zero) }
+    val joyAlpha by animateFloatAsState(if (joyActive) 1f else 0f, label = "floatingJoystickAlpha")
     val density = LocalDensity.current
-    val maxRadius = with(density) { 34.dp.toPx() }
+    val maxRadius = with(density) { 36.dp.toPx() }
+    val baseSizePx = with(density) { 110.dp.toPx() }
+    // UI-side claim deadzone (matches SimulationEngine.MOVE_DEADZONE, which is authoritative)
+    val deadzonePx = maxRadius * 0.08f
 
     DisposableEffect(Unit) {
         onDispose { onMove(0f, 0f) }
     }
 
     Box(
-        modifier = Modifier
-            .size(110.dp)
-            .clip(CircleShape)
-            .background(SurfaceLowest.copy(alpha = 0.62f))
-            .border(1.5.dp, OutlineVariant.copy(alpha = 0.85f), CircleShape)
-            .pointerInput(maxRadius) {
-                detectDragGestures(
-                    onDragEnd = {
-                        knobOffset = Offset.Zero
-                        onMove(0f, 0f)
-                    },
-                    onDragCancel = {
-                        knobOffset = Offset.Zero
+        modifier = modifier.pointerInput(maxRadius) {
+            awaitPointerEventScope {
+                var trackedId: PointerId? = null
+                var touchCenter = Offset.Zero
+                var claimed = false
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = if (trackedId != null) {
+                            event.changes.firstOrNull { it.id == trackedId }
+                        } else {
+                            event.changes.firstOrNull { it.pressed && !it.isConsumed }
+                        }
+                        if (change == null) continue
+                        if (!change.pressed) {
+                            trackedId = null
+                            claimed = false
+                            joyActive = false
+                            knob = Offset.Zero
+                            onMove(0f, 0f)
+                            continue
+                        }
+                        if (trackedId == null) {
+                            trackedId = change.id
+                            touchCenter = change.position
+                            center = change.position
+                            knob = Offset.Zero
+                            joyActive = true
+                            claimed = false
+                            continue
+                        }
+                        val offset = change.position - touchCenter
+                        val dist = offset.getDistance()
+                        val clamped = if (dist > maxRadius) offset * (maxRadius / dist) else offset
+                        knob = clamped
+                        // Claim (consume) only once the drag breaks the deadzone, so taps on
+                        // HUD buttons drawn above this zone are never stolen.
+                        if (dist > deadzonePx) claimed = true
+                        if (claimed) change.consume()
+                        if (dist < deadzonePx) {
+                            onMove(0f, 0f)
+                        } else {
+                            onMove(clamped.x / maxRadius, clamped.y / maxRadius)
+                        }
+                    }
+                } finally {
+                    if (joyActive) {
+                        joyActive = false
                         onMove(0f, 0f)
                     }
-                ) { change, dragAmount ->
-                    change.consume()
-                    val next = knobOffset + dragAmount
-                    val dist = next.getDistance()
-                    knobOffset = if (dist > maxRadius) next * (maxRadius / dist) else next
-                    onMove(knobOffset.x / maxRadius, knobOffset.y / maxRadius)
                 }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCircle(color = Tertiary.copy(alpha = 0.25f), radius = size.minDimension * 0.34f, style = Stroke(2f))
+            }
         }
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(knobOffset.x.roundToInt(), knobOffset.y.roundToInt()) }
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(SurfaceLow.copy(alpha = 0.94f))
-                .border(2.dp, Tertiary.copy(alpha = 0.8f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("MOVE", fontFamily = ArchivoFamily, fontSize = 8.sp, fontWeight = FontWeight.Bold, color = Tertiary)
+    ) {
+        if (joyAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            (center.x - baseSizePx / 2f).roundToInt(),
+                            (center.y - baseSizePx / 2f).roundToInt()
+                        )
+                    }
+                    .size(110.dp)
+                    .graphicsLayer { alpha = joyAlpha }
+                    .clip(CircleShape)
+                    .background(SurfaceLowest.copy(alpha = 0.5f))
+                    .border(1.5.dp, Tertiary.copy(alpha = 0.75f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(knob.x.roundToInt(), knob.y.roundToInt()) }
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(SurfaceLow.copy(alpha = 0.92f))
+                        .border(2.dp, Tertiary.copy(alpha = 0.9f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("MOVE", fontFamily = ArchivoFamily, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Tertiary)
+                }
+            }
         }
     }
 }
@@ -1235,20 +1334,24 @@ private fun QuickSlotButton(
 ) {
     Row(
         modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(3.dp))
-            .background(if (enabled) SurfaceLow else SurfaceLowest.copy(alpha = 0.5f))
-            .border(1.dp, if (enabled) OutlineVariant else OutlineVariant.copy(alpha = 0.25f), RoundedCornerShape(3.dp))
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (enabled) SurfaceLowest.copy(alpha = 0.78f) else SurfaceLowest.copy(alpha = 0.45f))
+            .border(
+                1.5.dp,
+                if (enabled) Outline.copy(alpha = 0.85f) else OutlineVariant.copy(alpha = 0.3f),
+                RoundedCornerShape(6.dp)
+            )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 6.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
             .testTag(tag),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = if (enabled) Secondary else MutedSteel, modifier = Modifier.size(15.dp))
+        Icon(icon, contentDescription = label, tint = if (enabled) Secondary else MutedSteel, modifier = Modifier.size(18.dp))
         Column {
-            Text(label, style = MonoSmall.copy(fontSize = 9.sp), color = if (enabled) OnBgDark else MutedSteel, maxLines = 1)
-            Text(count, style = MonoSmall.copy(fontSize = 9.sp), color = if (enabled) Tertiary else MutedSteel, maxLines = 1)
+            Text(label, style = MonoSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold), color = if (enabled) OnBgDark else MutedSteel, maxLines = 1)
+            Text(count, style = MonoSmall.copy(fontSize = 10.sp), color = if (enabled) Tertiary else MutedSteel, maxLines = 1)
         }
     }
 }

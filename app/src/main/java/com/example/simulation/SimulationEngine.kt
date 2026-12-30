@@ -336,6 +336,9 @@ class SimulationEngine(
         const val HAPTIC_IMPACT = 2
         const val HAPTIC_BOSS = 3
 
+        /** Movement stick deadzone: inputs with magnitude below this are treated as centered. */
+        const val MOVE_DEADZONE = 0.08f
+
         /** Fixed simulation quantum: every gameplay update runs in identical 1/60s steps. */
         const val FIXED_DT = 1f / 60f
         /** Largest frame delta fed into the accumulator per rendered frame (hitch guard). */
@@ -742,8 +745,18 @@ class SimulationEngine(
         }
         synchronized(lock) {
             if (isPaused || screen != AppScreen.GAMEPLAY) return
-            moveX = x.coerceIn(-1f, 1f)
-            moveZ = z.coerceIn(-1f, 1f)
+            // Vector clamp + deadzone: magnitude > 1 (e.g. full diagonal) is normalized
+            // so diagonals are never faster than straight movement, and sub-deadzone
+            // stick noise is treated as centered (no drift/jitter at rest).
+            val len = sqrt(x * x + z * z)
+            if (len < MOVE_DEADZONE) {
+                moveX = 0f
+                moveZ = 0f
+                return
+            }
+            val scale = if (len > 1f) 1f / len else 1f
+            moveX = x * scale
+            moveZ = z * scale
         }
     }
 
@@ -1680,8 +1693,10 @@ class SimulationEngine(
         } else {
             val targetVx = (rightX * nx + fwdX * (-nz)) * speed
             val targetVz = (rightZ * nx + fwdZ * (-nz)) * speed
-            // Smooth acceleration & crisp deceleration for weighty, fluid FPS locomotion
-            val accel = if (len > 0.08f) 14f else 16f
+            // Smooth acceleration & crisp deceleration for weighty, fluid FPS locomotion:
+            // exponential approach at 16/s while driving, stronger 20/s braking to a
+            // full stop (within the deadzone the target velocity is zero).
+            val accel = if (len > MOVE_DEADZONE) 16f else 20f
             val blend = (dt * accel).coerceAtMost(1f)
             velX += (targetVx - velX) * blend
             velZ += (targetVz - velZ) * blend
