@@ -60,6 +60,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerCancelException
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -1098,18 +1100,33 @@ fun GameplayHudScreen(
                                             var trackedPointerId: PointerId? = null
                                             var prevPos: Offset? = null
                                             while (true) {
-                                                val event = awaitPointerEvent()
-                                                val activeChange = if (trackedPointerId != null) {
-                                                    event.changes.firstOrNull { it.id == trackedPointerId && it.pressed }
-                                                        ?: event.changes.firstOrNull { it.pressed }
+                                                val event = try {
+                                                    // Initial pass: claim the pointer before the full-screen look pad's
+                                                    // Main-pass drag detector can arbitrate or cancel it mid-hold.
+                                                    awaitPointerEvent(PointerEventPass.Initial)
+                                                } catch (e: PointerCancelException) {
+                                                    // Stream cancelled: stop firing and keep listening instead of
+                                                    // dying silently with a stale pressed state.
+                                                    trackedPointerId = null
+                                                    prevPos = null
+                                                    if (firePressed) {
+                                                        firePressed = false
+                                                        onFireChanged(false)
+                                                    }
+                                                    continue
+                                                }
+                                                val trackedChange = if (trackedPointerId != null) {
+                                                    event.changes.firstOrNull { it.id == trackedPointerId }
                                                 } else {
                                                     event.changes.firstOrNull { it.pressed }
                                                 }
-                                                val pressed = activeChange != null
-                                                if (activeChange != null) {
-                                                    val switchedPointer = trackedPointerId != activeChange.id
-                                                    trackedPointerId = activeChange.id
-                                                    val curr = activeChange.position
+                                                // Batch for other pointers only: ignore it and HOLD current
+                                                // fire state (never recompute pressed from foreign batches).
+                                                if (trackedChange == null) continue
+                                                if (trackedChange.pressed) {
+                                                    val switchedPointer = trackedPointerId != trackedChange.id
+                                                    trackedPointerId = trackedChange.id
+                                                    val curr = trackedChange.position
                                                     if (!switchedPointer) {
                                                         prevPos?.let { p ->
                                                             val dx = curr.x - p.x
@@ -1120,14 +1137,22 @@ fun GameplayHudScreen(
                                                         }
                                                     }
                                                     prevPos = curr
-                                                    activeChange.consume()
+                                                    // Consumed in Initial pass so the look pad never drag-tracks
+                                                    // this pointer (no gesture steal / cancel fights).
+                                                    trackedChange.consume()
+                                                    if (!firePressed) {
+                                                        firePressed = true
+                                                        onFireChanged(true)
+                                                    }
                                                 } else {
+                                                    // Tracked pointer released: stop firing. Strictly no
+                                                    // fallback adoption of other fingers still touching down.
                                                     trackedPointerId = null
                                                     prevPos = null
-                                                }
-                                                if (pressed != firePressed) {
-                                                    firePressed = pressed
-                                                    onFireChanged(pressed)
+                                                    if (firePressed) {
+                                                        firePressed = false
+                                                        onFireChanged(false)
+                                                    }
                                                 }
                                             }
                                         }

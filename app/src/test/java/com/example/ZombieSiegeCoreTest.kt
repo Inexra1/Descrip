@@ -1083,4 +1083,52 @@ class ZombieSiegeCoreTest {
         engine.setFiring(false)
         assertTrue("haptics disabled must emit nothing", calls.isEmpty())
     }
+
+    @Test
+    fun holdToFire_firesContinuouslyAtWeaponRateUntilReleased() {
+        val engine = SimulationEngine(audio = null)
+        engine.updateSettings(GameSettings(difficulty = DifficultyLevel.RECRUIT))
+        engine.startNewGame()
+        // Default primary is the MK-18 carbine (650 RPM, 30-round magazine)
+        assertEquals("mk18", engine.uiState.value.primaryWeapon.defId)
+        assertEquals(30, engine.uiState.value.primaryWeapon.ammoInMag)
+
+        engine.setFiring(true)
+        var steps = 0
+        // ~0.5s of hold: multiple rounds, but paced by RPM (not an instant mag dump).
+        // 650 RPM = one shot per ~5.5 fixed steps -> ~5 shots in 30 steps.
+        repeat(30) {
+            engine.step(SimulationEngine.FIXED_DT)
+            steps++
+        }
+        val ammoAfterShortHold = engine.uiState.value.primaryWeapon.ammoInMag
+        assertTrue("hold must fire repeatedly (ammo=$ammoAfterShortHold)", ammoAfterShortHold <= 26)
+        assertTrue("hold must be paced by weapon RPM, not instant (ammo=$ammoAfterShortHold)", ammoAfterShortHold >= 24)
+
+        // Keep holding: the magazine must empty near 650 RPM pacing (~175 steps total).
+        while (engine.uiState.value.primaryWeapon.ammoInMag > 0 && steps < 600) {
+            engine.step(SimulationEngine.FIXED_DT)
+            steps++
+        }
+        assertEquals("magazine must empty under sustained hold", 0, engine.uiState.value.primaryWeapon.ammoInMag)
+        assertTrue("mag should empty near 650 RPM pacing (steps=$steps is too fast)", steps >= 120)
+        assertTrue("mag should empty near 650 RPM pacing (steps=$steps is too slow)", steps <= 260)
+
+        // Still holding: auto-reload must complete and firing resume without re-pressing.
+        var resumed = false
+        var guard = 0
+        while (!resumed && guard < 300) {
+            engine.step(SimulationEngine.FIXED_DT)
+            guard++
+            val ammo = engine.uiState.value.primaryWeapon.ammoInMag
+            if (ammo in 1 until 30) resumed = true
+        }
+        assertTrue("hold must resume firing after auto-reload", resumed)
+
+        // Release: the gun must stop immediately and stay stopped.
+        engine.setFiring(false)
+        val ammoAtRelease = engine.uiState.value.primaryWeapon.ammoInMag
+        repeat(120) { engine.step(SimulationEngine.FIXED_DT) }
+        assertEquals("released trigger must not fire", ammoAtRelease, engine.uiState.value.primaryWeapon.ammoInMag)
+    }
 }
