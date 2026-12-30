@@ -1028,7 +1028,7 @@ class ZombieSiegeCoreTest {
             val (x, z) = point
             assertFalse("$name inside a prop collider", insideAnyProp(x, z))
         }
-        for (sp in map.enemySpawnPoints) {
+        for (sp in map.spawnPoints) {
             assertFalse("spawn $sp inside a prop collider", insideAnyProp(sp.x, sp.z))
         }
 
@@ -1042,7 +1042,7 @@ class ZombieSiegeCoreTest {
             val (x, z) = point
             assertTrue("$name unreachable from player spawn", grid.isReachable(x, z))
         }
-        for (sp in map.enemySpawnPoints) {
+        for (sp in map.spawnPoints) {
             assertTrue("spawn $sp unreachable from player spawn", grid.isReachable(sp.x, sp.z))
         }
         // The new colliders themselves must block flow (not decorative data)
